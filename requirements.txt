@@ -1,0 +1,4 @@
+ortools
+openpyxl
+pillow
+PySide6

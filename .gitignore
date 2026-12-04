@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.py[cod]
+data/
+*.xlsx
+*.pdf
+IMG_*.JPG
+IMG_*.jpg
+IMG_*.PNG
+IMG_*.png

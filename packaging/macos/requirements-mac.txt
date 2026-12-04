@@ -1,0 +1,5 @@
+PySide6>=6.8
+ortools>=9.11
+openpyxl>=3.1
+pillow>=10.0
+pyinstaller>=6.10
