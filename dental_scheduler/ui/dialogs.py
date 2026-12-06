@@ -15,8 +15,10 @@ from dental_scheduler.models import (
     PERIODS,
     PERIOD_LABELS,
     hhmm_to_min,
+    is_clinic_slot_allowed,
     min_to_hhmm,
     normalize_doctor_code,
+    set_clinic_cancelled,
 )
 from dental_scheduler.solver import ScheduleResult, check_manual_assignment
 from .theme import (
@@ -365,6 +367,10 @@ class ClinicEditorDialog(tk.Toplevel):
             self.conflict_lbl.pack_forget()
 
     def _save(self, resolve: bool) -> None:
+        if self.state.finalized:
+            messagebox.showerror("已定案鎖死", "本月班表已定案鎖死，無法新增或修改門診。", parent=self)
+            self.destroy()
+            return
         start_s = self.start_var.get().strip()
         end_s = self.end_var.get().strip()
         try:
@@ -380,6 +386,12 @@ class ClinicEditorDialog(tk.Toplevel):
         date_s = self.date_var.get().strip()
         code = self._selected_doc_code()
         period = self._selected_period()
+        is_cancelled = bool(self.cancelled_var.get())
+        if not is_cancelled:
+            slot_ok, slot_reason = is_clinic_slot_allowed(date_s, period)
+            if not slot_ok:
+                messagebox.showerror("禁止排診時段", slot_reason, parent=self)
+                return
         rule = self.state.doctor_rules.get(code)
 
         if self.is_new:
@@ -542,6 +554,9 @@ class DayClinicsDialog(tk.Toplevel):
             ttk.Button(right, text=toggle_lbl, command=lambda c=clinic: self._toggle_cancel(c)).pack(fill="x", pady=2)
 
     def _add_clinic(self) -> None:
+        if self.state.finalized:
+            messagebox.showinfo("已定案鎖死", "本月班表已定案鎖死，無法新增門診。", parent=self)
+            return
         ClinicEditorDialog(
             self,
             self.state,
@@ -552,6 +567,9 @@ class DayClinicsDialog(tk.Toplevel):
         )
 
     def _edit_clinic(self, clinic: ClinicSession) -> None:
+        if self.state.finalized:
+            messagebox.showinfo("已定案鎖死", "本月班表已定案鎖死，無法修改門診。", parent=self)
+            return
         ClinicEditorDialog(
             self,
             self.state,
@@ -562,7 +580,11 @@ class DayClinicsDialog(tk.Toplevel):
         )
 
     def _toggle_cancel(self, clinic: ClinicSession) -> None:
-        clinic.cancelled = not clinic.cancelled
+        try:
+            set_clinic_cancelled(self.state, clinic, not clinic.cancelled)
+        except ValueError as exc:
+            messagebox.showerror("禁止操作", str(exc), parent=self)
+            return
         self._render_list()
         self.on_changed(False)
 

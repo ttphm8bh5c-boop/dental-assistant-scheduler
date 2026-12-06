@@ -68,6 +68,8 @@ class DentalSchedulerApp:
         self._resize_after_id: Optional[str] = None
         self._last_viewport: tuple[int, int] = (w, h)
         self._other_tabs_dirty: bool = False
+        self._corrupt_file_guard: Optional[Path] = None
+        self._last_load_error: Optional[str] = None
 
         self.state: AppState = self._load_or_init_state()
         self.result: Optional[ScheduleResult] = self._deserialize_result(self.state.last_result)
@@ -77,7 +79,7 @@ class DentalSchedulerApp:
         self._bind_responsive_events()
         self.refresh_all()
 
-        if auto_solve_on_empty and self.result is None:
+        if auto_solve_on_empty and self.result is None and self._corrupt_file_guard is None:
             self.run_solve(show_popup=False)
 
     @staticmethod
@@ -93,8 +95,10 @@ class DentalSchedulerApp:
         if self.state_path.exists():
             try:
                 return load_state(str(self.state_path))
-            except Exception:
-                pass
+            except Exception as exc:
+                self._corrupt_file_guard = self.state_path
+                self._last_load_error = f"讀取「{self.state_path}」失敗：{exc}"
+                return create_demo_state()
         st = create_demo_state()
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -103,12 +107,17 @@ class DentalSchedulerApp:
             pass
         return st
 
-    def save_current_state(self) -> None:
+    def save_current_state(self) -> bool:
+        if self._corrupt_file_guard is not None and self._corrupt_file_guard == self.state_path:
+            print(f"[warn] Refused to overwrite damaged file: {self.state_path}")
+            return False
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
             save_state(self.state, str(self.state_path))
+            return True
         except Exception as exc:
             print(f"[warn] Failed to save state: {exc}")
+            return False
 
     # ------------------------------------------------------------------
     # Responsive Zoom & Resize Handling

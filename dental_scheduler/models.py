@@ -156,6 +156,7 @@ ROLE_STATUS_LABELS = {
 
 SCHEMA_VERSION = 4
 HARD_WEEKLY_CLINIC_CAP = 12
+HARD_DAILY_CLINIC_CAP = 3
 HARD_HOLIDAY_WEEKLY_CLINIC_CAP = 10
 ANNUAL_LEAVE_CLINIC_CREDIT = 2
 HARD_DAILY_MAX_HOURS = 9.0
@@ -169,7 +170,9 @@ DEFAULT_PENDING_ROSTER_NOTES: dict[str, str] = {
     "Linda": "待確認備註：值日生／見習（預設不加入自動排班；不計入跟診正式人力，僅供見習／值日生）",
 }
 
-# Verified Taiwan National Holidays (2026-2027 official calendar + fixed annual holidays fallback)
+# Clinic scheduling holiday credit basis (診所排班折抵口徑):
+# 2026-2027 Taiwan clinic holiday baseline; excludes Teachers' Day (9/28) and Xiaonianye per clinic policy,
+# labels Lunar New Year as 除夕～初五, and can be adjusted against DGPA official calendars via Holiday Manager.
 TAIWAN_NATIONAL_HOLIDAYS: dict[str, str] = {
     # 2026 (農曆新年 除夕～初五共 6 天)
     "2026-01-01": "元旦",
@@ -1637,11 +1640,12 @@ class AppState:
     def active_doctor_codes(self) -> list[str]:
         return [code for code, r in self.doctor_rules.items() if r.active and not r.archived]
 
-    def active_clinics(self) -> list[ClinicSession]:
+    def active_clinics(self, include_disallowed: bool = False) -> list[ClinicSession]:
         return [
             c
             for c in self.clinics
             if not c.cancelled
+            and (include_disallowed or is_clinic_slot_allowed(c.date, c.period)[0])
             and (
                 c.doctor_code not in self.doctor_rules
                 or (self.doctor_rules[c.doctor_code].active and not self.doctor_rules[c.doctor_code].archived)
@@ -2901,6 +2905,22 @@ def add_clinic_session(
     return clinic
 
 
+def set_clinic_cancelled(
+    state: AppState,
+    clinic: ClinicSession,
+    cancelled: bool,
+) -> None:
+    """Safely cancel or restore a clinic session, enforcing finalized and slot locks."""
+    if state.finalized:
+        raise ValueError("本月班表已定案鎖死，無法停診／復原。")
+    if not cancelled:
+        validate_clinic_slot(clinic.date, clinic.period)
+        clinic.cancelled = False
+        confirm_date_closed(state, clinic.date, False)
+    else:
+        clinic.cancelled = True
+
+
 def add_doctor_rule(
     state: AppState,
     code: str,
@@ -3744,6 +3764,7 @@ def result_covers_full_month_formal(
     state: AppState,
     result: Union[dict[str, Any], Any],
     target_week_keys: Optional[Iterable[Union[dt.date, str]]] = None,
+    adjacent_states: Optional[list[AppState]] = None,
 ) -> tuple[bool, str]:
     """Return (True, '') iff `result` is a formal-passed incumbent covering ALL weeks of `state`."""
     if not result:
@@ -3812,7 +3833,7 @@ def result_covers_full_month_formal(
                     r = in_scope_by_key.get((aname, wk))
                     if r is None:
                         return (False, f"正式結果缺少助理 {aname} 於 {format_week_label(wk)} 的週配額明細")
-                    quota = compute_assistant_week_quota(state, asst_obj, wk)
+                    quota = compute_assistant_week_quota(state, asst_obj, wk, adjacent_states=adjacent_states)
                     if not bool(r.get("data_complete", False)) or not quota.data_complete:
                         return (False, f"週次 {r.get('week_label') or wk} 資料未齊")
                     if bool(r.get("negative_target", False)) or quota.negative_target:
@@ -3874,7 +3895,9 @@ def finalize_month_state(
             )
             if freshness != "fresh":
                 raise ValueError(f"無法定案（{fresh_reason}），請先重新執行正式排班。")
-            covers_ok, covers_reason = result_covers_full_month_formal(state, res, weeks)
+            covers_ok, covers_reason = result_covers_full_month_formal(
+                state, res, weeks, adjacent_states=adjacent_states
+            )
             if not covers_ok:
                 raise ValueError(f"無法定案（{covers_reason}）。")
     ts = (now or dt.datetime.now()).isoformat(timespec="seconds")
@@ -4299,10 +4322,46 @@ def max_work_days_for_week(
     return max(0, base_days - annual_mon_sat)
 
 
+def resolve_holidays_for_week(
+    state: AppState,
+    week_key: Union[dt.date, str],
+    adjacent_states: Optional[list[AppState]] = None,
+) -> dict[str, str]:
+    """Resolve national holidays in Sun-Sat `week_key` symmetrically across current & adjacent months."""
+    sync_national_holidays(state)
+    adj_by_ym: dict[tuple[int, int], AppState] = {}
+    for adj in (adjacent_states or []):
+        sync_national_holidays(adj)
+        adj_by_ym[(adj.year, adj.month)] = adj
+
+    wk_dates = week_dates_sun_sat(week_key)
+    week_touches_state_month = any(
+        (dt.date.fromisoformat(ds).year, dt.date.fromisoformat(ds).month) == (state.year, state.month)
+        for ds in wk_dates
+    )
+    resolved: dict[str, str] = {}
+    for d_str in wk_dates:
+        d_obj = dt.date.fromisoformat(d_str)
+        ym = (d_obj.year, d_obj.month)
+        hol_lbl: Optional[str] = None
+        if ym == (state.year, state.month):
+            hol_lbl = state.holiday_dates.get(d_str)
+        elif ym in adj_by_ym:
+            hol_lbl = adj_by_ym[ym].holiday_dates.get(d_str)
+        elif d_str in state.holiday_dates:
+            hol_lbl = state.holiday_dates.get(d_str)
+        elif week_touches_state_month and is_holiday_calendar_supported(d_obj.year):
+            hol_lbl = TAIWAN_NATIONAL_HOLIDAYS.get(d_str)
+        if hol_lbl is not None:
+            resolved[d_str] = str(hol_lbl or "國定假日").strip()
+    return resolved
+
+
 def compute_assistant_week_quota(
     state: AppState,
     assistant: Union[Assistant, str],
     week_key: Union[dt.date, str],
+    adjacent_states: Optional[list[AppState]] = None,
 ) -> WeekQuota:
     """Compute Weekly-12 quota & leave breakdown for `assistant` in Sun-Sat `week_key`."""
     if isinstance(assistant, str):
@@ -4326,8 +4385,8 @@ def compute_assistant_week_quota(
     mon_sat_set = set(week_workdates_mon_sat(wk))
     is_full_week_annual = mon_sat_set.issubset(set(annual_dates))
 
-    all_holidays = set(sync_national_holidays(state))
-    hol_dates = sorted(d for d in all_holidays if wk <= d <= we)
+    hol_map = resolve_holidays_for_week(state, wk, adjacent_states=adjacent_states)
+    hol_dates = sorted(hol_map.keys())
     has_hol = len(hol_dates) > 0
     holiday_credit = 2 if has_hol else 0  # Max 2 credits per week even if >= 2 holidays
 
@@ -4557,6 +4616,7 @@ class ScheduleValidationResult:
 def validate_schedule_inputs(
     state: AppState,
     week_keys: Optional[Iterable[Union[dt.date, str]]] = None,
+    adjacent_states: Optional[list[AppState]] = None,
 ) -> ScheduleValidationResult:
     """Validate leaves, closed-day conflicts, negative targets, 1-per-week 排休, locks, completeness & counting rules."""
     targets = (
@@ -4662,7 +4722,7 @@ def validate_schedule_inputs(
                     }
                 )
 
-            q = compute_assistant_week_quota(state, asst, wk)
+            q = compute_assistant_week_quota(state, asst, wk, adjacent_states=adjacent_states)
             if q.negative_target:
                 issue = ValidationIssue(
                     code="NEGATIVE_WEEKLY_TARGET",

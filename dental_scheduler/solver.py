@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -17,6 +18,7 @@ from dental_scheduler.models import (
     ClinicSession,
     DEFAULT_PERIOD_TIMES,
     DOCTOR_ORDER,
+    HARD_DAILY_CLINIC_CAP,
     HARD_DAILY_MAX_HOURS,
     HARD_HOLIDAY_WEEKLY_CLINIC_CAP,
     HARD_WEEKLY_CLINIC_CAP,
@@ -737,11 +739,11 @@ def _blocking_whole_day_leave(state: AppState, assistant_name: str, date_str: st
     return None
 
 
-def _build_tasks(state: AppState) -> list[_Task]:
+def _build_tasks(state: AppState, include_disallowed: bool = False) -> list[_Task]:
     """Build active clinic tasks only (counter and duty roles are retired from active scheduling)."""
     tasks: list[_Task] = []
 
-    for c in state.active_clinics():
+    for c in state.active_clinics(include_disallowed=include_disallowed):
         s_min = hhmm_to_min(c.start_time)
         e_min = hhmm_to_min(c.end_time)
         doc_code = normalize_doctor_code(c.doctor_code)
@@ -835,6 +837,17 @@ def _evaluate_task_for_assistant(
     ext_day_tasks = ext_tasks_by_asst_date.get((asst.name, task.date), [])
     same_day = [ot for ot in held_tasks if ot.task_id != task.task_id and ot.date == task.date]
     overlapping = [ot for ot in same_day + ext_day_tasks if _tasks_conflict(task, ot)]
+    new_day_clinics = (
+        0
+        if (asst.is_trainee or task.task_type != "clinic")
+        else _count_tasks_clinics(
+            state,
+            [ot for ot in same_day + ext_day_tasks if ot.task_type == "clinic"] + [task],
+        )
+    )
+    over_day_clinics = (
+        0 if (asst.is_trainee or task.task_type != "clinic") else max(0, new_day_clinics - HARD_DAILY_CLINIC_CAP)
+    )
 
     wk = week_key_for_date(task.date)
     same_wk_tasks: list[_Task] = []
@@ -885,17 +898,21 @@ def _evaluate_task_for_assistant(
     )
     adds_clinic_count = new_w_clinics > w_clinics
 
-    quota = compute_assistant_week_quota(state, asst, wk)
+    quota = compute_assistant_week_quota(state, asst, wk, adjacent_states=adjacent_states)
     w_cap = _effective_week_clinic_cap(state, asst, quota, solve_mode=solve_mode)
     is_hol_week = quota.has_national_holiday
+    bonus = 2 if getattr(quota, "no_off_override", False) else 0
     ceiling_w_cap = (
-        HARD_HOLIDAY_WEEKLY_CLINIC_CAP if is_hol_week else HARD_WEEKLY_CLINIC_CAP
+        (HARD_HOLIDAY_WEEKLY_CLINIC_CAP if is_hol_week else HARD_WEEKLY_CLINIC_CAP) + bonus
     )
 
     over_day_min = max(0, new_day_min - max_day_min)
     over_week_min = max(0, new_wk_min - max_week_min)
     over_week_clinics = (
         0 if asst.is_trainee else (max(0, new_w_clinics - w_cap) if adds_clinic_count else 0)
+    )
+    over_hard_week_clinics = (
+        0 if asst.is_trainee else (max(0, new_w_clinics - ceiling_w_cap) if adds_clinic_count else 0)
     )
     pattern_reasons: list[str] = []
     if check_day_pattern and not asst.is_trainee and task.task_type == "clinic":
@@ -932,6 +949,7 @@ def _evaluate_task_for_assistant(
         and not leaves
         and not overlapping
         and not pattern_reasons
+        and over_day_clinics == 0
         and over_day_min == 0
         and over_week_min == 0
         and over_week_clinics == 0
@@ -946,6 +964,9 @@ def _evaluate_task_for_assistant(
         "real_week_start": wk,
         "week_key": wk,
         "is_holiday_week": is_hol_week,
+        "new_day_clinics": new_day_clinics,
+        "daily_clinic_cap": HARD_DAILY_CLINIC_CAP,
+        "over_day_clinics": over_day_clinics,
         "day_min": day_min,
         "new_day_min": new_day_min,
         "added_min": added_min,
@@ -960,6 +981,7 @@ def _evaluate_task_for_assistant(
         "week_clinic_cap": w_cap,
         "ceiling_week_clinic_cap": ceiling_w_cap,
         "over_week_clinics": over_week_clinics,
+        "over_hard_week_clinics": over_hard_week_clinics,
         "can_relax_day": (new_day_min <= int(round(HARD_DAILY_MAX_HOURS * 60))),
         "can_relax_week": (new_wk_min <= int(round(HARD_WEEKLY_MAX_HOURS * 60))),
         "slot_allowed": slot_allowed,
@@ -1211,7 +1233,24 @@ def _validate_locks_internal(
                 )
                 for d_s in week_dates_sun_sat(wk)
             )
-            quota = compute_assistant_week_quota(state, asst, wk)
+            if not asst.is_trainee and t.task_type == "clinic":
+                day_c_cnt = _count_tasks_clinics(
+                    state,
+                    [ot for ot in (ext_day_tasks + cur_day_list) if ot.task_type == "clinic"] + [t],
+                )
+                if day_c_cnt > HARD_DAILY_CLINIC_CAP:
+                    conflicts.append(
+                        LockConflict(
+                            task_id=t.task_id,
+                            date=t.date,
+                            period=t.period,
+                            target_label=t.target_label,
+                            assistant_name=name,
+                            reason=f"鎖定總診數超過當日診數上限（{HARD_DAILY_CLINIC_CAP} 診）",
+                        )
+                    )
+                    continue
+            quota = compute_assistant_week_quota(state, asst, wk, adjacent_states=adjacent_states)
             w_cap = _effective_week_clinic_cap(state, asst, quota, solve_mode=solve_mode)
 
             if (
@@ -1284,7 +1323,7 @@ def validate_locks(
     solve_mode: str = "trial",
 ) -> list[LockConflict]:
     """Return all lock conflicts in the current AppState."""
-    tasks = _build_tasks(state)
+    tasks = _build_tasks(state, include_disallowed=True)
     conflicts, _ = _validate_locks_internal(
         state, tasks, adjacent_states=adjacent_states, solve_mode=solve_mode
     )
@@ -1301,7 +1340,7 @@ def check_manual_assignment(
 ) -> list[str]:
     """Real-time conflict check before manually assigning/locking an assistant to a task."""
     warnings: list[str] = []
-    tasks = _build_tasks(state)
+    tasks = _build_tasks(state, include_disallowed=True)
     task_map = {t.task_id: t for t in tasks}
     target = task_map.get(task_id)
     if target is None:
@@ -1365,6 +1404,10 @@ def check_manual_assignment(
             f"時段重疊：{other.target_label} ({other.start_time}-{other.end_time})"
         )
 
+    if ev["over_day_clinics"] > 0:
+        warnings.append(
+            f"超過當日診數上限：合計 {ev['new_day_clinics']} 診 > {ev['daily_clinic_cap']} 診"
+        )
     if ev["over_day_min"] > 0:
         warnings.append(
             f"超過當日工時上限：合計 {ev['new_day_min'] / 60:.1f}h > {ev['eff_daily_max_hours']:.1f}h"
@@ -1696,6 +1739,11 @@ def _build_base_model(
                     - (sum(day_handoff_terms) if day_handoff_terms else 0)
                 )
                 eff_ext_cnt = max(0, ext_day_cnt - ext_handoff_cnt)
+                if eff_ext_cnt >= HARD_DAILY_CLINIC_CAP:
+                    if day_local_vars:
+                        model.Add(eff_local_expr <= 0)
+                elif len(day_local_vars) + eff_ext_cnt > HARD_DAILY_CLINIC_CAP:
+                    model.Add(eff_local_expr + eff_ext_cnt <= HARD_DAILY_CLINIC_CAP)
 
                 if include_single_day_vars:
                     day_single_term: Any = 0
@@ -1826,7 +1874,7 @@ def _build_base_model(
                         ext_full_days_by_asst_wk.get((a.name, ed_wk), 0) + 1
                     )
             for wk in resolved_target_weeks:
-                quota_wk = compute_assistant_week_quota(state, a, wk)
+                quota_wk = compute_assistant_week_quota(state, a, wk, adjacent_states=adjacent_states)
                 if not quota_wk.data_complete:
                     continue
                 req_r = max(0, quota_wk.required_clinics)
@@ -1961,9 +2009,12 @@ def _build_base_model(
                 if tue_sat_terms:
                     model.Add(sum(wk_f2wks) >= sum(mf_fulls) + sum(tue_sat_terms) - 5)
 
-        # Optional counting rule: >=1 clinic on ALL open available days (no 排休/特休), even if 0 eligible clinics
+        # Optional counting rule: >=1 clinic on ALL open available days (no 排休/特休), capped by remaining weekly quota & >=2 clinics/day rule
         if min_one_avail_day and not a.is_trainee:
             for wk in all_sun_sat_weeks:
+                q_wk = compute_assistant_week_quota(state, a, wk, adjacent_states=adjacent_states)
+                if solve_mode == "trial" and not q_wk.data_complete:
+                    continue
                 mon_sat = week_workdates_mon_sat(wk)
                 ext_worked_dates = {
                     d_s
@@ -1971,6 +2022,17 @@ def _build_base_model(
                     if any(et.task_type == "clinic" for et in ext_tasks_by_asst_date.get((a.name, d_s), []))
                 }
                 rem_mwd = max(0, max_work_days_for_week(state, a, wk) - len(ext_worked_dates))
+                ext_c_wk, _ = ext_loads.get((a.name, wk), (0, 0))
+                if (
+                    solve_mode == "formal"
+                    and wk in target_week_set
+                    and q_wk.data_complete
+                    and not q_wk.no_off_override
+                ):
+                    eff_cap_wk = q_wk.required_clinics
+                else:
+                    eff_cap_wk = _effective_week_clinic_cap(state, a, q_wk, solve_mode=solve_mode)
+                rem_cap_wk = max(0, eff_cap_wk - ext_c_wk)
                 open_avail_dates = [
                     d_s
                     for d_s in mon_sat
@@ -1978,7 +2040,17 @@ def _build_base_model(
                     and d_s not in ext_worked_dates
                     and not is_assistant_off_on_date(state, a.name, d_s)
                 ]
-                if 0 < len(open_avail_dates) <= rem_mwd:
+                if not open_avail_dates or rem_mwd <= 0 or rem_cap_wk <= 0:
+                    continue
+                if solve_mode == "trial" and len(open_avail_dates) > rem_mwd:
+                    continue
+                max_days_by_cap = 1 if rem_cap_wk == 1 else (rem_cap_wk // 2)
+                k_req = min(len(open_avail_dates), rem_mwd, max_days_by_cap)
+                if k_req <= 0:
+                    continue
+                if rem_cap_wk == 1:
+                    relax_single_day_keys.add((a.name, wk))
+                if len(open_avail_dates) <= k_req:
                     for date_str in open_avail_dates:
                         day_clinic_vars = [
                             x[(a.name, dt_t.task_id)]
@@ -1986,11 +2058,10 @@ def _build_base_model(
                             if dt_t.task_type == "clinic"
                         ]
                         if day_clinic_vars:
-                            model.Add(sum(day_clinic_vars) >= 1)
                             day_c_tasks = [
                                 dt_t for dt_t in by_date.get(date_str, []) if dt_t.task_type == "clinic"
                             ]
-                            can_work_two = bool(ext_tasks_by_asst_date.get((a.name, date_str)))
+                            can_work_two = bool(ext_tasks_by_asst_date.get((a.name, date_str))) or rem_cap_wk == 1
                             if not can_work_two:
                                 for i_t in range(len(day_c_tasks)):
                                     for j_t in range(i_t + 1, len(day_c_tasks)):
@@ -2001,8 +2072,8 @@ def _build_base_model(
                                                 break
                                     if can_work_two:
                                         break
-                            if not can_work_two:
-                                relax_single_day_dates.add((a.name, date_str))
+                            if can_work_two or solve_mode == "formal":
+                                model.Add(sum(day_clinic_vars) >= 1)
                         else:
                             unmet_avail_day_conflicts.append(
                                 LockConflict(
@@ -2016,18 +2087,27 @@ def _build_base_model(
                             )
                             if solve_mode in ("formal", "diagnostic"):
                                 model.AddBoolOr([])
-                    q_wk = compute_assistant_week_quota(state, a, wk)
-                    if (
-                        solve_mode == "formal"
-                        and wk in target_week_set
-                        and q_wk.data_complete
-                        and not q_wk.no_off_override
-                    ):
-                        eff_cap_wk = q_wk.required_clinics
+                else:
+                    worked_avail_vars: list[Any] = []
+                    for date_str in open_avail_dates:
+                        wv = day_worked_var_by_asst_date.get((a.name, date_str))
+                        if wv is not None:
+                            worked_avail_vars.append(wv)
+                    if len(worked_avail_vars) < k_req:
+                        unmet_avail_day_conflicts.append(
+                            LockConflict(
+                                task_id=f"{wk}_AVAIL_DAYS",
+                                date=open_avail_dates[0],
+                                period="ALL",
+                                target_label="可用日至少一診規則",
+                                assistant_name=a.name,
+                                reason=f"可用日可排日數不足（需至少 {k_req} 天有診，僅 {len(worked_avail_vars)} 天有符合資格之門診）",
+                            )
+                        )
+                        if solve_mode in ("formal", "diagnostic"):
+                            model.AddBoolOr([])
                     else:
-                        eff_cap_wk = _effective_week_clinic_cap(state, a, q_wk, solve_mode=solve_mode)
-                    if 2 * (len(open_avail_dates) + len(ext_worked_dates)) > eff_cap_wk:
-                        relax_single_day_keys.add((a.name, wk))
+                        model.Add(sum(worked_avail_vars) >= k_req)
 
         # Daily max hours constraint (enforcing global hard 9h ceiling, including external shifts on same date)
         for date_str in by_date:
@@ -2055,7 +2135,7 @@ def _build_base_model(
                     - (sum(w_deducts) if w_deducts else 0)
                 )
                 total_week_expr = worked_expr + ext_c
-                quota = compute_assistant_week_quota(state, a, wk)
+                quota = compute_assistant_week_quota(state, a, wk, adjacent_states=adjacent_states)
 
                 if solve_mode == "formal":
                     if wk in target_week_set and quota.data_complete:
@@ -2267,6 +2347,37 @@ class _CancelCallback(cp_model.CpSolverSolutionCallback):
             self.StopSearch()
 
 
+def _solve_with_cancel(
+    solver: cp_model.CpSolver,
+    model: cp_model.CpModel,
+    should_stop: Any = None,
+) -> int:
+    """Solve `model` and interrupt CP-SAT cleanly even before any incumbent is found."""
+    if should_stop is None:
+        return solver.Solve(model)
+    if should_stop():
+        return cp_model.UNKNOWN
+    cb = _CancelCallback(should_stop)
+    done_ev = threading.Event()
+
+    def _watch() -> None:
+        while not done_ev.wait(0.05):
+            try:
+                if should_stop():
+                    solver.StopSearch()
+                    break
+            except Exception:
+                break
+
+    watcher = threading.Thread(target=_watch, daemon=True)
+    watcher.start()
+    try:
+        return solver.Solve(model, cb)
+    finally:
+        done_ev.set()
+        watcher.join(timeout=0.5)
+
+
 def _build_weekly_and_cycle_summaries(
     state: AppState,
     tasks: list[_Task],
@@ -2303,7 +2414,7 @@ def _build_weekly_and_cycle_summaries(
 
     for asst in active_assts:
         for wk in resolved_weeks:
-            quota = compute_assistant_week_quota(state, asst, wk)
+            quota = compute_assistant_week_quota(state, asst, wk, adjacent_states=adjacent_states)
             ext_c, ext_min = ext_loads.get((asst.name, wk), (0, 0))
             actual_clinics = sum(
                 _count_tasks_clinics(
@@ -2627,7 +2738,7 @@ def _compute_week_supply_metrics(
         min_annual_leave_days_for_feasibility = 0
 
         for asst in active_assts:
-            quota = compute_assistant_week_quota(state, asst, wk)
+            quota = compute_assistant_week_quota(state, asst, wk, adjacent_states=adjacent_states)
             req = max(0, quota.required_clinics)
             total_required_clinics += req
             mon_sat = week_workdates_mon_sat(wk)
@@ -2927,7 +3038,10 @@ def _compute_weekly_overflow_alerts(
         if not sched_dates:
             continue
 
-        quotas_wk = {a.name: compute_assistant_week_quota(state, a, wk) for a in active_reg_assts}
+        quotas_wk = {
+            a.name: compute_assistant_week_quota(state, a, wk, adjacent_states=adjacent_states)
+            for a in active_reg_assts
+        }
         wk_c_idx = int(cycle_index_for_date(wk))
 
         for d_str in sched_dates:
@@ -3260,6 +3374,118 @@ def compute_schedule_summaries(
     }
 
 
+def evaluate_manual_clinic_assignment(
+    state: AppState,
+    clinic_id: str,
+    assistant_name: str,
+    current_assignments: Optional[dict[str, list[str]]] = None,
+    adjacent_states: Optional[list[AppState]] = None,
+) -> dict[str, Any]:
+    """Structured hard-block vs soft-warning evaluation for manual assignment and validation."""
+    tasks = _build_tasks(state, include_disallowed=True)
+    task_map = {t.task_id: t for t in tasks}
+    target = task_map.get(clinic_id)
+    asst = state.assistants.get(assistant_name)
+    if target is None or asst is None:
+        msg = "找不到門診或助理資料"
+        return {
+            "is_assigned": False,
+            "hard_errors": [msg],
+            "soft_warnings": [],
+            "warnings": [msg],
+            "hard_blocked": True,
+            "can_add": False,
+        }
+    if not asst.active or asst.archived:
+        msg = (
+            "見習助理（目前未啟用，無法手動補排跟診）"
+            if (asst.is_trainee and not asst.archived)
+            else "助理已停用或封存，無法排診"
+        )
+        return {
+            "is_assigned": False,
+            "hard_errors": [msg],
+            "soft_warnings": [],
+            "warnings": [msg],
+            "hard_blocked": True,
+            "can_add": False,
+        }
+
+    ca = current_assignments or {}
+    held_tasks = [
+        task_map[tid]
+        for tid, names in ca.items()
+        if tid != clinic_id and assistant_name in names and tid in task_map
+    ]
+    ext_loads = _compute_sun_sat_external_loads(state, adjacent_states)
+    ev = _evaluate_task_for_assistant(
+        state,
+        target,
+        asst,
+        held_tasks,
+        ext_loads=ext_loads,
+        adjacent_states=adjacent_states,
+        solve_mode="trial",
+    )
+
+    hard_errors: list[str] = []
+    soft_warnings: list[str] = []
+
+    if not ev["slot_allowed"]:
+        hard_errors.append(ev["slot_reason"])
+    if not ev["qualified"]:
+        if not asst.can_work_period(target.period):
+            p_zh = PERIOD_LABELS.get(target.period, target.period)
+            hard_errors.append(f"{assistant_name} 已設定不上{p_zh}（{target.period}）")
+        elif target.task_type == "clinic":
+            hard_errors.append(
+                f"{assistant_name} 未具備 {format_doctor_display(target.doctor_code or '')} 跟診資格"
+            )
+        else:
+            role_zh = ROLE_TYPE_LABELS.get(target.role_type or "", "該職務")
+            hard_errors.append(f"{assistant_name} 未具備{role_zh}資格")
+    if ev["whole_day_leave"] is not None:
+        hard_errors.append(f"與{ev['whole_day_leave']}衝突：{target.date} 全天禁止指派")
+    for u in ev["leaves"]:
+        scope_label = "全天" if u.scope == "ALL_DAY" else f"{u.scope} {u.start_time}-{u.end_time}"
+        hard_errors.append(f"與請假衝突：{u.date} {scope_label}")
+    for other in ev["overlapping"]:
+        hard_errors.append(
+            f"時段重疊：{other.target_label} ({other.start_time}-{other.end_time})"
+        )
+    if ev["over_day_clinics"] > 0:
+        hard_errors.append(
+            f"超過當日診數上限：合計 {ev['new_day_clinics']} 診 > {ev['daily_clinic_cap']} 診"
+        )
+    if ev["over_day_min"] > 0:
+        hard_errors.append(
+            f"超過當日工時上限：合計 {ev['new_day_min'] / 60:.1f}h > {ev['eff_daily_max_hours']:.1f}h"
+        )
+    if ev["over_week_min"] > 0:
+        hard_errors.append(
+            f"超過當週工時上限（{format_week_label(ev['week_key'], include_cycle=False)}）：合計 {ev['new_week_min'] / 60:.1f}h > {ev['eff_weekly_max_hours']:.1f}h"
+        )
+    if ev["over_hard_week_clinics"] > 0:
+        hol_tag = "（國定假日週）" if ev["is_holiday_week"] else ""
+        hard_errors.append(
+            f"超過當週診數硬上限{hol_tag}（{format_week_label(ev['week_key'], include_cycle=False)}）：合計 {ev['new_week_clinics']} 診 > {ev['ceiling_week_clinic_cap']} 診"
+        )
+    elif ev["over_week_clinics"] > 0:
+        soft_warnings.append(
+            f"加派後超過個人週目標上限（{format_week_label(ev['week_key'], include_cycle=False)}）：合計 {ev['new_week_clinics']} 診（目標上限 {ev['week_clinic_cap']} 診）"
+        )
+
+    all_warnings = hard_errors + soft_warnings
+    return {
+        "is_assigned": assistant_name in ca.get(clinic_id, []),
+        "hard_errors": hard_errors,
+        "soft_warnings": soft_warnings,
+        "warnings": all_warnings,
+        "hard_blocked": bool(hard_errors),
+        "can_add": (assistant_name not in ca.get(clinic_id, [])) and (not hard_errors),
+    }
+
+
 def suggest_manual_clinics_for_assistant(
     state: AppState,
     result: Optional[Union[ScheduleResult, dict[str, Any]]],
@@ -3296,24 +3522,15 @@ def suggest_manual_clinics_for_assistant(
             warnings: list[str] = []
             hard_blocked = False
         else:
-            warnings = check_manual_assignment(
+            ev_man = evaluate_manual_clinic_assignment(
                 state,
                 c.id,
                 assistant_name,
                 current_assignments=current_assignments,
                 adjacent_states=adjacent_states,
-                solve_mode="trial",
             )
-            hard_blocked = any(
-                (
-                    "時段重疊" in w
-                    or "全天禁止指派" in w
-                    or "請假衝突" in w
-                    or "停用或封存" in w
-                    or "固定休診日" in w
-                )
-                for w in warnings
-            )
+            warnings = ev_man["warnings"]
+            hard_blocked = ev_man["hard_blocked"]
         doc_rule = state.doctor_rules.get(c.doctor_code)
         doc_label = format_doctor_display(c.doctor_code, doc_rule.name if doc_rule else "")
         entries.append(
@@ -3361,6 +3578,7 @@ def rebuild_result_after_manual_edits(
     new_clinic_assignments: dict[str, list[str]],
     adjacent_states: Optional[list[AppState]] = None,
     target_week_keys: Optional[Iterable[Union[dt.date, str]]] = None,
+    validate_assignments: bool = True,
 ) -> ScheduleResult:
     """Recompute all ScheduleResult stats, summaries, gaps, alerts and fingerprints after manual roster edits."""
     prev_res: Optional[ScheduleResult] = (
@@ -3392,6 +3610,34 @@ def rebuild_result_after_manual_edits(
         for t in tasks
         if t.task_type == "clinic"
     }
+    if validate_assignments:
+        violations: list[str] = []
+        clinic_by_id = {c.id: c for c in state.clinics}
+        for tid, names in (new_clinic_assignments or {}).items():
+            if not names:
+                continue
+            cl_obj = clinic_by_id.get(tid)
+            if cl_obj is not None:
+                slot_ok, slot_reason = is_clinic_slot_allowed(cl_obj.date, cl_obj.period)
+                if not slot_ok:
+                    violations.append(
+                        f"{cl_obj.date} {PERIOD_LABELS.get(cl_obj.period, cl_obj.period)}：{slot_reason}"
+                    )
+        for t in tasks:
+            if t.task_type != "clinic":
+                continue
+            for name in clinic_assignments.get(t.task_id, []):
+                ev_man = evaluate_manual_clinic_assignment(
+                    state,
+                    t.task_id,
+                    name,
+                    current_assignments=clinic_assignments,
+                    adjacent_states=adjacent_states,
+                )
+                for err in ev_man["hard_errors"]:
+                    violations.append(f"{t.date} {PERIOD_LABELS.get(t.period, t.period)} {t.target_label} / {name}：{err}")
+        if violations:
+            raise ValueError("手動指派違反排班硬規則：\n" + "\n".join(violations[:6]))
     role_assignments: dict[str, list[str]] = (
         {k: list(v) for k, v in prev_res.role_assignments.items()} if prev_res is not None else {}
     )
@@ -3511,7 +3757,7 @@ def solve_schedule(
         raise ValueError(f"無效的求解模式：{solve_mode!r}（僅支援 'formal' | 'diagnostic' | 'trial'）")
 
     t0 = time.perf_counter()
-    all_tasks = _build_tasks(state)
+    all_tasks = _build_tasks(state, include_disallowed=True)
     resolved_target_weeks = _resolve_target_week_keys(state, all_tasks, target_week_keys)
     target_wk_set = set(resolved_target_weeks)
     tasks = [t for t in all_tasks if week_key_for_date(t.date) in target_wk_set]
@@ -3783,8 +4029,7 @@ def solve_schedule(
         m1.Maximize(sum(ctx1["is_complete"].values()))
 
     solver1 = _configure_solver(s1_budget)
-    cb1 = _CancelCallback(should_stop) if should_stop else None
-    status1 = solver1.Solve(m1, cb1) if cb1 else solver1.Solve(m1)
+    status1 = _solve_with_cancel(solver1, m1, should_stop)
 
     if status1 not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         elapsed = round(time.perf_counter() - t0, 3)
@@ -4015,15 +4260,13 @@ def solve_schedule(
         )
         ctx1b, m1b, x1b, s1b_ef_entries = _build_stage1b(can_pin_trial_min, try_zero_handoff)
         solver1b = _configure_solver(s1b_budget)
-        cb1b = _CancelCallback(should_stop) if should_stop else None
-        status1b = solver1b.Solve(m1b, cb1b) if cb1b else solver1b.Solve(m1b)
+        status1b = _solve_with_cancel(solver1b, m1b, should_stop)
         if (can_pin_trial_min or try_zero_handoff) and status1b == cp_model.INFEASIBLE and not (should_stop and should_stop()):
             try_zero_handoff = False
             ctx1b, m1b, x1b, s1b_ef_entries = _build_stage1b(False, False)
             rem_1b_fb = max(0.0005, min(s1b_budget, float(time_limit_sec) - (time.perf_counter() - t0)) * 0.45)
             solver1b = _configure_solver(rem_1b_fb)
-            cb1b = _CancelCallback(should_stop) if should_stop else None
-            status1b = solver1b.Solve(m1b, cb1b) if cb1b else solver1b.Solve(m1b)
+            status1b = _solve_with_cancel(solver1b, m1b, should_stop)
         if status1b in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             s1_x_vals = {k: int(solver1b.Value(v)) for k, v in x1b.items()}
             s1_comp_vals = {k: int(solver1b.Value(v)) for k, v in ctx1b["is_complete"].items()}
@@ -4120,8 +4363,7 @@ def solve_schedule(
                 m1b.Minimize(sum(ctx1b["full_to_work_vars"]))
                 rem_after_1b = max(0.0005, float(time_limit_sec) - (time.perf_counter() - t0))
                 solver1c = _configure_solver(min(2.5, rem_after_1b * 0.4))
-                cb1c = _CancelCallback(should_stop) if should_stop else None
-                status1c = solver1c.Solve(m1b, cb1c) if cb1c else solver1c.Solve(m1b)
+                status1c = _solve_with_cancel(solver1c, m1b, should_stop)
                 if status1c in (cp_model.OPTIMAL, cp_model.FEASIBLE):
                     s1_x_vals = {k: int(solver1c.Value(v)) for k, v in x1b.items()}
                     s1_comp_vals = {k: int(solver1c.Value(v)) for k, v in ctx1b["is_complete"].items()}
@@ -4556,11 +4798,7 @@ def solve_schedule(
     if len(clinic_tasks) >= 40:
         # Stop Stage 2 once within 96 soft preference tie-breaker points (strictly below 120-pt monthly/eve/hl fairness & all recovery/overflow/proviso weights)
         solver2.parameters.absolute_gap_limit = 96
-    cb2 = _CancelCallback(should_stop) if should_stop else None
-    if should_stop and should_stop():
-        status2 = cp_model.UNKNOWN
-    else:
-        status2 = solver2.Solve(m2, cb2) if cb2 else solver2.Solve(m2)
+    status2 = _solve_with_cancel(solver2, m2, should_stop)
 
     # Extract final assignment from Stage 2 if solved, else Stage 1 fallback
     if status2 in (cp_model.OPTIMAL, cp_model.FEASIBLE):
@@ -4906,7 +5144,9 @@ def _compute_assistant_stats(
                     inc_wk_min += max(0, _task_union_minutes(loc_d + ext_d) - _task_union_minutes(ext_d))
             wk_min = inc_wk_min + em
             sun_sat_hours[wk] = round(wk_min / 60.0, 2)
-            sun_sat_required[wk] = compute_assistant_week_quota(state, asst_obj, wk).required_clinics
+            sun_sat_required[wk] = compute_assistant_week_quota(
+                state, asst_obj, wk, adjacent_states=adjacent_states
+            ).required_clinics
 
         max_day_h = round(max(daily_min.values()) / 60.0, 2) if daily_min else 0.0
         stats[name] = AssistantStats(
@@ -4956,7 +5196,7 @@ def _compute_assistant_stats(
                 w_key = legacy_id if use_legacy_ids else wk
                 worked_c = st_obj.sun_sat_weekly_clinics[wk]
                 total_w_min = int(round(st_obj.sun_sat_weekly_hours[wk] * 60))
-                quota = compute_assistant_week_quota(state, asst, wk)
+                quota = compute_assistant_week_quota(state, asst, wk, adjacent_states=adjacent_states)
                 w_cap = _effective_week_clinic_cap(state, asst, quota, solve_mode="trial")
                 rem_c = max(0, w_cap - worked_c)
 
@@ -5264,6 +5504,8 @@ def find_overtime_standby_candidates(
             reasons.append(f"達本週 {ev['week_clinic_cap']} 診上限{hol_tag}")
         if ev["over_week_min"] > 0:
             reasons.append(f"加排將超過週工時上限 {ev['eff_weekly_max_hours']:.0f}h")
+        if ev["over_day_clinics"] > 0:
+            reasons.append(f"達當日 {ev['daily_clinic_cap']} 診上限")
         if ev["over_day_min"] > 0:
             reasons.append(f"加排將超過當日 {ev['eff_daily_max_hours']:.0f}h")
 

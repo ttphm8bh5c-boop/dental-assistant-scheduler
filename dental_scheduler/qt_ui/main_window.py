@@ -187,9 +187,15 @@ class _SolveWorker(QtCore.QObject):
 class _SupercomputerSolveDialog(QtWidgets.QDialog):
     """Non-blocking progress dialog displayed while the solver thread runs."""
 
-    def __init__(self, parent: Optional[QtWidgets.QWidget], mode_zh: str = "排班"):
+    def __init__(
+        self,
+        parent: Optional[QtWidgets.QWidget],
+        mode_zh: str = "排班",
+        on_cancel: Optional[Any] = None,
+    ):
         super().__init__(parent)
         self._mode_zh = mode_zh
+        self._on_cancel = on_cancel
         self._allow_close = False
         self._start_ts = time.perf_counter()
 
@@ -234,11 +240,26 @@ class _SupercomputerSolveDialog(QtWidgets.QDialog):
         )
         lay.addWidget(self.progress)
 
+        btn_row = QtWidgets.QHBoxLayout()
+        btn_row.addStretch(1)
+        self.btn_cancel = QtWidgets.QPushButton("⏹ 中止排班")
+        self.btn_cancel.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_cancel.clicked.connect(self._handle_cancel_clicked)
+        btn_row.addWidget(self.btn_cancel)
+        btn_row.addStretch(1)
+        lay.addLayout(btn_row)
+
         self._timer = QtCore.QTimer(self)
         self._timer.setInterval(250)
         self._timer.timeout.connect(self._refresh_elapsed)
         self._refresh_elapsed()
         self._timer.start()
+
+    def _handle_cancel_clicked(self) -> None:
+        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.setText("⏳ 正在中止...")
+        if callable(self._on_cancel):
+            self._on_cancel()
 
     def _refresh_elapsed(self) -> None:
         elapsed = max(0.0, time.perf_counter() - self._start_ts)
@@ -926,18 +947,35 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_status_badges()
         self._dirty_tabs.update({0, 2, 3, 4, 5})
 
-    def apply_manual_result(self, new_result: ScheduleResult) -> None:
+    def apply_manual_result(self, new_result: ScheduleResult) -> bool:
         """Persist manually edited/confirmed weekly schedule result and refresh all views."""
         if self.state.finalized:
-            return
-        self.prev_result = self.result
+            return False
+        old_prev_res = self.prev_result
+        old_res = self.result
+        old_state_prev = self.state.prev_result
+        old_state_last = self.state.last_result
+        old_state_cycles = dict(self.state.cycle_results)
+
+        self.prev_result = old_res
         self.result = new_result
-        self._store_result(self.state, new_result, self.prev_result)
-        self.save_current_state()
+        self._store_result(self.state, new_result, old_res)
+        if not self.save_current_state():
+            self.prev_result = old_prev_res
+            self.result = old_res
+            self.state.prev_result = old_state_prev
+            self.state.last_result = old_state_last
+            self.state.cycle_results = old_state_cycles
+            self.refresh_all()
+            if hasattr(self, "gaps_tab"):
+                self.gaps_tab.refresh()
+                self._dirty_tabs.discard(3)
+            return False
         self.refresh_all()
         if hasattr(self, "gaps_tab"):
             self.gaps_tab.refresh()
             self._dirty_tabs.discard(3)
+        return True
 
     def _adjacent_month_states(
         self,
@@ -1333,11 +1371,20 @@ class MainWindow(QtWidgets.QMainWindow):
         thread.start()
         return True
 
+    def _cancel_active_solve(self) -> None:
+        if not self._is_solving:
+            return
+        self._cancel_solve_event.set()
+        if hasattr(self, "optimality_badge"):
+            self.optimality_badge.setText("⏳ 正在中止排班運算...")
+
     def _show_solve_wait_dialog(self, mode_zh: str) -> None:
         self._hide_solve_wait_dialog()
         if self._closing_pending or not (self.show_error_popup or self.isVisible()):
             return
-        dlg = _SupercomputerSolveDialog(self, mode_zh=mode_zh)
+        dlg = _SupercomputerSolveDialog(
+            self, mode_zh=mode_zh, on_cancel=self._cancel_active_solve
+        )
         self._solve_wait_dialog = dlg
         if self.isVisible():
             center = self.frameGeometry().center()
@@ -1576,8 +1623,8 @@ class MainWindow(QtWidgets.QMainWindow):
         """Pump Qt events until any active background solve finishes."""
         if not self._is_solving:
             return True
-        loop = QtCore.QEventLoop(self)
-        timer = QtCore.QTimer(self)
+        loop = QtCore.QEventLoop()
+        timer = QtCore.QTimer()
         timer.setSingleShot(True)
         completed = [False]
 
@@ -1592,12 +1639,16 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._solve_done_callbacks.append(_done)
         timer.timeout.connect(_on_timeout)
-        timer.start(timeout_ms)
-        if self._is_solving:
-            loop.exec()
-        timer.stop()
-        if _done in self._solve_done_callbacks:
-            self._solve_done_callbacks.remove(_done)
+        try:
+            timer.start(timeout_ms)
+            if self._is_solving:
+                loop.exec()
+        finally:
+            timer.stop()
+            if _done in self._solve_done_callbacks:
+                self._solve_done_callbacks.remove(_done)
+            timer.deleteLater()
+            loop.deleteLater()
         return bool(completed[0] and (not self._is_solving))
 
     def run_solve(
@@ -2123,7 +2174,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.optimality_badge.setStyleSheet(
                 f"background:{opt_bg}; color:{opt_fg}; font-weight:700; padding:2px 8px; border-radius:4px;"
             )
-            sf_clinics, sf_rows = compute_shortfall_totals(r.weekly_quota_rows)
+            cyc_quota_rows = [
+                row for row in r.weekly_quota_rows if row.get("week_key") in cyc_set
+            ]
+            sf_clinics, sf_rows = compute_shortfall_totals(cyc_quota_rows)
             sum_fg = COLORS["danger"] if (r.gaps or r.conflicts or sf_clinics > 0) else COLORS["success"]
             if sf_clinics > 0:
                 sf_str = f" ｜ 週差額：{sf_clinics} 班（{sf_rows} 人週）"

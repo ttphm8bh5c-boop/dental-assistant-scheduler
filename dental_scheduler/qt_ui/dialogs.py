@@ -31,6 +31,7 @@ from dental_scheduler.models import (
     is_clinic_slot_allowed,
     normalize_doctor_code,
     pick_unique_doctor_color,
+    set_clinic_cancelled,
     set_national_holiday,
     sync_national_holidays,
     week_dates_sun_sat,
@@ -317,9 +318,18 @@ class ClinicEditorDialog(QtWidgets.QDialog):
         # Footer buttons
         btns = QtWidgets.QHBoxLayout()
         if not self.is_new and self.clinic is not None:
-            cancel_txt = "復原此診" if self.clinic.cancelled else "標記停診（取消此診）"
+            slot_ok, slot_reason = is_clinic_slot_allowed(self.clinic.date, self.clinic.period)
+            blocked_restore = bool(self.clinic.cancelled and not slot_ok)
+            cancel_txt = (
+                "🔒 固定休診不可復原"
+                if blocked_restore
+                else ("復原此診" if self.clinic.cancelled else "標記停診（取消此診）")
+            )
             cancel_btn = QtWidgets.QPushButton(cancel_txt)
             cancel_btn.setObjectName("DangerBtn")
+            cancel_btn.setEnabled((not self.state.finalized) and (not blocked_restore))
+            if blocked_restore:
+                cancel_btn.setToolTip(slot_reason)
             cancel_btn.clicked.connect(self._toggle_cancel)
             btns.addWidget(cancel_btn)
         btns.addStretch()
@@ -513,7 +523,12 @@ class ClinicEditorDialog(QtWidgets.QDialog):
             return
         if self.clinic is None:
             return
-        self.clinic.cancelled = not self.clinic.cancelled
+        try:
+            set_clinic_cancelled(self.state, self.clinic, not self.clinic.cancelled)
+        except ValueError as exc:
+            if popups_enabled(self):
+                QtWidgets.QMessageBox.warning(self, "禁止復原門診", str(exc))
+            return
         self.accept()
         self.on_saved(True)
 
@@ -932,8 +947,13 @@ class DayClinicsDialog(QtWidgets.QDialog):
                     )
                     row.addWidget(btn_time)
 
-                    btn_cancel = QtWidgets.QPushButton("復原" if c.cancelled else "停診")
-                    btn_cancel.setEnabled(not self.state.finalized)
+                    blocked_restore = bool(c.cancelled and not slot_ok)
+                    btn_cancel = QtWidgets.QPushButton(
+                        "🔒 不可復原" if blocked_restore else ("復原" if c.cancelled else "停診")
+                    )
+                    btn_cancel.setEnabled((not self.state.finalized) and (not blocked_restore))
+                    if blocked_restore:
+                        btn_cancel.setToolTip(slot_reason)
                     btn_cancel.clicked.connect(lambda _ch=False, cl=c: self._toggle_cancel_clinic(cl))
                     row.addWidget(btn_cancel)
 
@@ -970,9 +990,12 @@ class DayClinicsDialog(QtWidgets.QDialog):
         if self.state.finalized:
             show_finalized_locked_info(self)
             return
-        clinic.cancelled = not clinic.cancelled
-        if not clinic.cancelled:
-            confirm_date_closed(self.state, clinic.date, False)
+        try:
+            set_clinic_cancelled(self.state, clinic, not clinic.cancelled)
+        except ValueError as exc:
+            if popups_enabled(self):
+                QtWidgets.QMessageBox.warning(self, "禁止復原門診", str(exc))
+            return
         self._sync_day_controls()
         self._render_list()
         self._emit_changed(False)

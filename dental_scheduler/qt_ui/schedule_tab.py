@@ -41,6 +41,7 @@ from dental_scheduler.solver import (
     ScheduleResult,
     compute_schedule_summaries,
     compute_shortfall_totals,
+    evaluate_manual_clinic_assignment,
     rebuild_result_after_manual_edits,
     suggest_manual_clinics_for_assistant,
 )
@@ -387,13 +388,30 @@ class ManualAssistantFillDialog(QtWidgets.QDialog):
                 return
         self.toggle_clinic(clinic_id, add=True)
 
-    def toggle_clinic(self, clinic_id: str, add: bool) -> ScheduleResult:
+    def toggle_clinic(self, clinic_id: str, add: bool) -> Optional[ScheduleResult]:
         state = self.get_state()
+        if state.finalized:
+            show_finalized_locked_info(self, "月份已定案鎖死", "本月班表已定案鎖死，無法手動補班或修改人員。")
+            return None
         cur_res = self.get_result()
         if cur_res is not None and getattr(cur_res, "has_incumbent", True):
             new_ca = {k: list(v) for k, v in cur_res.clinic_assignments.items()}
         else:
             new_ca = {c.id: list(c.locked_assistants) for c in state.active_clinics()}
+
+        if add:
+            ev_man = evaluate_manual_clinic_assignment(
+                state,
+                clinic_id,
+                self.assistant_name,
+                current_assignments=new_ca,
+                adjacent_states=self.adjacent_states,
+            )
+            if ev_man["hard_blocked"]:
+                msg = "\n".join(ev_man["hard_errors"])
+                if popups_enabled(self):
+                    QtWidgets.QMessageBox.warning(self, "不可手動補排", msg)
+                raise ValueError(msg)
 
         cur_list = list(new_ca.get(clinic_id, []))
         if add:
@@ -410,7 +428,9 @@ class ManualAssistantFillDialog(QtWidgets.QDialog):
             adjacent_states=self.adjacent_states,
             target_week_keys=weeks_in_cycle(self.cycle_idx),
         )
-        self.on_manual_result_updated(updated)
+        res_saved = self.on_manual_result_updated(updated)
+        if res_saved is False:
+            return None
         self.refresh_rows()
         return updated
 
@@ -1393,6 +1413,15 @@ class ScheduleTab(QtWidgets.QWidget):
             for r in (getattr(result, "cycle_summary_rows", None) or [])
         }
 
+        solved_wk_set = (
+            set(result.target_week_keys)
+            if (result is not None and result.target_week_keys)
+            else set(cyc_weeks)
+        )
+        in_scope_weekly_rows = [
+            r for r in summaries["weekly_quota_rows"] if r.get("week_key") in solved_wk_set
+        ]
+
         if hasattr(self, "manual_shortfall_lbl"):
             if result is None:
                 self.manual_shortfall_lbl.setText("尚未排班")
@@ -1401,11 +1430,19 @@ class ScheduleTab(QtWidgets.QWidget):
                     "padding:2px 8px; border-radius:4px;"
                 )
             else:
-                wk_sf_clinics, wk_sf_rows = compute_shortfall_totals(weekly_rows)
-                cyc_sf_clinics, cyc_sf_rows = compute_shortfall_totals(summaries["weekly_quota_rows"])
+                wk_in_scope = wk in solved_wk_set
+                wk_sf_clinics, wk_sf_rows = (
+                    compute_shortfall_totals(weekly_rows) if wk_in_scope else (0, 0)
+                )
+                cyc_sf_clinics, cyc_sf_rows = compute_shortfall_totals(in_scope_weekly_rows)
                 if cyc_sf_clinics > 0:
+                    wk_tail = (
+                        f"｜本週待補 {wk_sf_clinics} 班（{wk_sf_rows} 人）"
+                        if wk_in_scope
+                        else "｜本週未納入本次部分求解"
+                    )
                     self.manual_shortfall_lbl.setText(
-                        f"⚠ 週差額：{cyc_sf_clinics} 班（{cyc_sf_rows} 人週）｜本週待補 {wk_sf_clinics} 班（{wk_sf_rows} 人）"
+                        f"⚠ 週差額：{cyc_sf_clinics} 班（{cyc_sf_rows} 人週）{wk_tail}"
                     )
                     self.manual_shortfall_lbl.setStyleSheet(
                         f"background:{COLORS['danger_soft']}; color:{COLORS['danger']}; font-size:8.5pt; font-weight:700; "
@@ -1418,7 +1455,11 @@ class ScheduleTab(QtWidgets.QWidget):
                         "padding:2px 8px; border-radius:4px;"
                     )
 
+        wk_in_solve_scope = (result is None) or (wk in solved_wk_set)
+
         def _wk_needs_fill(r: dict) -> bool:
+            if not wk_in_solve_scope:
+                return False
             rr = res_wk_map.get((r["assistant_name"], r["week_key"])) or {}
             p11 = bool(rr.get("proviso_11_applied", r.get("proviso_11_applied", False)))
             if r.get("negative_target"):
@@ -1446,6 +1487,8 @@ class ScheduleTab(QtWidgets.QWidget):
             note_parts = [f"排休:{sched_str}"]
             if not row["data_complete"]:
                 note_parts.append("資料未齊")
+            elif not wk_in_solve_scope:
+                note_parts.append("未納入本次部分求解")
             elif row.get("negative_target"):
                 note_parts.append("資料待確認(<0)")
             elif is_proviso_11:
@@ -1479,22 +1522,23 @@ class ScheduleTab(QtWidgets.QWidget):
                     it.setBackground(QtGui.QColor("#E0F2FE"))
                     if c_i in (7, 8):
                         it.setForeground(QtGui.QColor("#0369A1"))
-                elif row.get("negative_target") or (row["data_complete"] and delta_val < 0):
+                elif wk_in_solve_scope and (row.get("negative_target") or (row["data_complete"] and delta_val < 0)):
                     it.setBackground(QtGui.QColor(COLORS["danger_soft"]))
                     if c_i in (7, 8):
                         it.setForeground(QtGui.QColor(COLORS["danger"]))
-                elif row["data_complete"] and delta_val > 0 and result is not None:
+                elif wk_in_solve_scope and row["data_complete"] and delta_val > 0 and result is not None:
                     it.setBackground(QtGui.QColor("#ECFDF5"))
                     if c_i in (7, 8):
                         it.setForeground(QtGui.QColor("#065F46"))
-                elif row["data_complete"] and delta_val == 0 and result is not None:
+                elif wk_in_solve_scope and row["data_complete"] and delta_val == 0 and result is not None:
                     if c_i in (7, 8):
                         it.setForeground(QtGui.QColor(COLORS["success"]))
                 self.weekly_summary_table.setItem(r_i, c_i, it)
 
         cycle_rows.sort(
             key=lambda r: (
-                0 if (r["all_data_complete"] and int(r["delta"]) < 0) else 1,
+                0 if (int(r.get("shortfall", 0)) > 0 or (r["all_data_complete"] and int(r["delta"]) < 0)) else 1,
+                -int(r.get("shortfall", 0)),
                 int(r["delta"]),
                 r["assistant_name"],
             )
@@ -1532,13 +1576,15 @@ class ScheduleTab(QtWidgets.QWidget):
     def _open_clinic_editor(self, clinic: ClinicSession) -> None:
         ClinicEditorDialog(self, self.get_state(), self.get_result(), self.on_state_changed, clinic=clinic).exec()
 
-    def _on_manual_result_updated(self, new_result: ScheduleResult) -> None:
+    def _on_manual_result_updated(self, new_result: ScheduleResult) -> bool:
         if self.on_manual_result_updated is not None:
-            self.on_manual_result_updated(new_result)
-            return
+            res = self.on_manual_result_updated(new_result)
+            return True if res is None else bool(res)
         win = self.window()
         if hasattr(win, "apply_manual_result"):
-            win.apply_manual_result(new_result)
+            res = win.apply_manual_result(new_result)
+            return True if res is None else bool(res)
+        return True
 
     def open_manual_fill_dialog(
         self,

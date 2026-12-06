@@ -667,17 +667,19 @@ class GapsTab(QtWidgets.QWidget):
         else:
             self.overflow_banner.setVisible(False)
 
-        # ---- Weekly Quota & Shortfall Rows ----
+        # ---- Weekly Quota & Shortfall Rows (strictly scoped to solved weeks for consistent totals) ----
+        solved_wk_set = set(result.target_week_keys) if result.target_week_keys else set(target_weeks)
+        eff_target_weeks = [w for w in target_weeks if w in solved_wk_set] or list(target_weeks)
         saved_rows = {
             (row["week_key"], row["assistant_name"]): row
             for row in result.weekly_quota_rows
-            if row.get("week_key") in target_weeks and row.get("assistant_name")
+            if row.get("week_key") in eff_target_weeks and row.get("assistant_name")
         }
-        if set(result.target_week_keys) == set(target_weeks) and saved_rows:
+        if saved_rows and all(any(wk == w for (w, _an) in saved_rows) for wk in eff_target_weeks):
             self._quota_rows = list(saved_rows.values())
         else:
             rows = compute_schedule_summaries(
-                state, result, adjacent_states=self._adjacent_states(), target_week_keys=target_weeks
+                state, result, adjacent_states=self._adjacent_states(), target_week_keys=eff_target_weeks
             )["weekly_quota_rows"]
             self._quota_rows = [
                 saved_rows.get((row["week_key"], row["assistant_name"]), row) for row in rows

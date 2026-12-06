@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime as dt
 import tempfile
 import unittest
 from pathlib import Path
@@ -32,6 +33,27 @@ from dental_scheduler.solver import (
 )
 
 
+def _eff_day_clinic_count(day_shifts, combined_1630: bool = True) -> int:
+    cnt = len(day_shifts)
+    if not combined_1630:
+        return cnt
+    i_pm = sum(
+        1
+        for s in day_shifts
+        if s.get("period") == "PM"
+        and s.get("end_time") == "16:30"
+        and normalize_doctor_code(s.get("task_id", "").rsplit("_", 1)[-1]) == "I"
+    )
+    k_pm = sum(
+        1
+        for s in day_shifts
+        if s.get("period") == "PM"
+        and s.get("start_time") == "16:30"
+        and normalize_doctor_code(s.get("task_id", "").rsplit("_", 1)[-1]) == "K"
+    )
+    return max(0, cnt - min(i_pm, k_pm))
+
+
 def _prepare_formal_ready_month(st):
     """Populate complete boundary days, counting-rule confirmations, 1 排休/week & locks for formal solve."""
     from dental_scheduler.models import (
@@ -55,7 +77,8 @@ def _prepare_formal_ready_month(st):
             if d not in existing_dates:
                 add_clinic_session(st, d, "AM", "K", "09:00", "12:00")
                 add_clinic_session(st, d, "PM", "I", "14:00", "16:30")
-                add_clinic_session(st, d, "EVE", "C", "18:00", "21:00")
+                if dt.date.fromisoformat(d).weekday() != 5:
+                    add_clinic_session(st, d, "EVE", "C", "18:00", "21:00")
     for wk in wks:
         wds = week_workdates_mon_sat(wk)
         for i, a in enumerate(st.active_assistants()):
@@ -4623,23 +4646,28 @@ class TestRound2CodexRemediationAcceptance(unittest.TestCase):
         from unittest import mock
         from ortools.sat.python import cp_model
         from PySide6 import QtWidgets
-        from dental_scheduler.models import set_assistant_annual_leave, set_assistant_scheduled_off, set_week_locked
+        from dental_scheduler.models import set_assistant_annual_leave, set_assistant_scheduled_off, set_national_holiday, set_week_locked
         from dental_scheduler.qt_ui.main_window import MainWindow
 
         # 1) Diagnostic mode preserves valid locks even when locked clinics (7) exceed weekly quota (6)
         st = self._build_week_state(["2027-01-03"], ["Aria"], clinics_per_day=3)
         set_assistant_scheduled_off(st.assistants["Aria"], "2027-01-04", True)
-        for d in ("2027-01-05", "2027-01-06", "2027-01-08"):
+        set_national_holiday(st, "2027-01-04", True)
+        for d in ("2027-01-05", "2027-01-06"):
             set_assistant_annual_leave(st.assistants["Aria"], d, True)
-        # Keep 2027-01-07 total daily hours <= 9h (2h + 2h + 1.5h + 2h = 7.5h) so all 7 locks are hard-valid!
-        st.get_clinic("2027-01-07_AM_K").end_time = "11:00"
-        st.get_clinic("2027-01-07_PM_I").end_time = "16:00"
-        st.get_clinic("2027-01-07_EVE_C").end_time = "20:00"
-        add_clinic_session(st, "2027-01-07", "PM", "K", "16:30", "18:00")
         set_week_locked(st, "2027-01-03", True)
+        lock_targets = {
+            "2027-01-07_AM_K",
+            "2027-01-07_PM_I",
+            "2027-01-08_AM_K",
+            "2027-01-08_PM_I",
+            "2027-01-08_EVE_C",
+            "2027-01-09_AM_K",
+            "2027-01-09_PM_P",
+        }
         locked_ids = []
         for c in st.active_clinics():
-            if c.date in ("2027-01-07", "2027-01-09"):
+            if c.id in lock_targets:
                 c.locked_assistants = ["Aria"]
                 locked_ids.append(c.id)
         self.assertEqual(len(locked_ids), 7)
@@ -6671,19 +6699,21 @@ class TestRound6AndWeeklySurplusRulesAcceptance(unittest.TestCase):
         st_real = _prepare_formal_ready_month(create_demo_state())
         res_real = solve_schedule(st_real, time_limit_sec=12.0, solve_mode="formal")
         self.assertTrue(res_real.formal_passed, res_real.formal_status_message)
+        combined_r = st_real.counting_rules.get("handoff_1630_count_mode", "combined") == "combined"
         for a_real in st_real.active_assistants():
             if a_real.is_trainee:
                 continue
-            by_wk: dict[str, Counter] = {}
+            by_wk: dict[str, dict[str, list[dict]]] = {}
             for s in res_real.assistant_stats[a_real.name].shifts:
                 if s.get("task_type", "clinic") != "clinic":
                     continue
                 d_str = s["date"]
                 from dental_scheduler.models import week_key_for_date
-                by_wk.setdefault(week_key_for_date(d_str), Counter())[d_str] += 1
-            for wk_r, d_ctr in by_wk.items():
-                fulls_r = [d for d, cnt in d_ctr.items() if cnt == 3]
-                self.assertEqual(len(fulls_r) % 2, 0, f"{a_real.name} week {wk_r} odd 3-clinic days: {dict(d_ctr)}")
+                by_wk.setdefault(week_key_for_date(d_str), {}).setdefault(d_str, []).append(s)
+            for wk_r, d_map in by_wk.items():
+                eff_ctr = {d: _eff_day_clinic_count(shs, combined_r) for d, shs in d_map.items()}
+                fulls_r = [d for d, cnt in eff_ctr.items() if cnt == 3]
+                self.assertEqual(len(fulls_r) % 2, 0, f"{a_real.name} week {wk_r} odd 3-clinic days: {eff_ctr}")
                 for fd in fulls_r:
                     self.assertLess(dt.date.fromisoformat(fd).weekday(), 5)
 
@@ -6716,22 +6746,23 @@ class TestRound6AndWeeklySurplusRulesAcceptance(unittest.TestCase):
         st_jan = _prepare_formal_ready_month(create_demo_state())
         res_jan = solve_schedule(st_jan, time_limit_sec=12.0, solve_mode="formal")
         self.assertTrue(res_jan.formal_passed, res_jan.formal_status_message)
+        combined_j = st_jan.counting_rules.get("handoff_1630_count_mode", "combined") == "combined"
         for a in st_jan.active_assistants():
             if a.is_trainee:
                 continue
-            wk_day_cnts: dict[str, dict[str, int]] = {}
+            wk_day_shifts: dict[str, dict[str, list[dict]]] = {}
             wk_day_periods: dict[str, dict[str, set[str]]] = {}
             for s in res_jan.assistant_stats[a.name].shifts:
                 if s.get("task_type", "clinic") != "clinic":
                     continue
                 d_s = s["date"]
                 wk = week_key_for_date(d_s)
-                wk_day_cnts.setdefault(wk, {})
-                wk_day_cnts[wk][d_s] = wk_day_cnts[wk].get(d_s, 0) + 1
+                wk_day_shifts.setdefault(wk, {}).setdefault(d_s, []).append(s)
                 wk_day_periods.setdefault(wk, {}).setdefault(d_s, set()).add(s["period"])
-            for wk, dmap in wk_day_cnts.items():
+            for wk, dmap in wk_day_shifts.items():
                 self.assertLessEqual(len(dmap), 5, f"{a.name} worked {len(dmap)} days in {wk}")
-                for d_s, cnt in dmap.items():
+                for d_s, shs in dmap.items():
+                    cnt = _eff_day_clinic_count(shs, combined_j)
                     self.assertGreaterEqual(cnt, 2, f"{a.name} had 1-clinic day on {d_s}: {wk_day_periods[wk][d_s]}")
                     pers = wk_day_periods[wk][d_s]
                     self.assertFalse("AM" in pers and "EVE" in pers and "PM" not in pers, f"{a.name} had AM+EVE split on {d_s}")
@@ -6968,7 +6999,8 @@ class TestRound6AndWeeklySurplusRulesAcceptance(unittest.TestCase):
         for d_j in ("2027-01-01", "2027-01-02"):
             add_clinic_session(st_jan_cm, d_j, "AM", "K", "09:00", "12:00")
             add_clinic_session(st_jan_cm, d_j, "PM", "I", "14:00", "17:00")
-            add_clinic_session(st_jan_cm, d_j, "EVE", "C", "18:00", "21:00")
+            if dt.date.fromisoformat(d_j).weekday() != 5:
+                add_clinic_session(st_jan_cm, d_j, "EVE", "C", "18:00", "21:00")
         set_week_locked(st_jan_cm, "2026-12-27", True)
         res_cm = solve_schedule(st_jan_cm, time_limit_sec=10.0, solve_mode="diagnostic", target_week_keys=["2026-12-27"], adjacent_states=[st_dec])
         self.assertTrue(res_cm.has_incumbent)
@@ -7026,11 +7058,7 @@ class TestRound6AndWeeklySurplusRulesAcceptance(unittest.TestCase):
                     if eff_cnt >= 3:
                         full_cnt += 1
                         self.assertLess(dt.date.fromisoformat(d_s).weekday(), 5)
-                expected_min_singles = max(0, 2 * open_avail_cnt - req_r)
-                if expected_min_singles == 0:
-                    self.assertEqual(single_cnt, 0)
-                else:
-                    self.assertGreaterEqual(single_cnt, expected_min_singles)
+                self.assertEqual(single_cnt, 0)
                 self.assertEqual((single_cnt + full_cnt) % 2, 0)
 
     def test_r6_12_four_week_24_workday_cycle_calendar_lock_gray_names_and_print(self):
@@ -7899,9 +7927,9 @@ class TestFourWeekScopeRegression(unittest.TestCase):
                     "2027-01-04_AM_C": ["Aria", "Mia", "Nora"],
                     "2027-01-04_PM_C": ["Mia", "Nora"],
                     "2027-01-04_EVE_C": ["Mia", "Nora"],
-                    "2027-01-05_AM_C": ["Mia", "Nora"],
+                    "2027-01-05_AM_C": ["Nora"],
                     "2027-01-05_AM_N": ["Mia"],  # gap: needs 2, has 1
-                    "2027-01-05_PM_C": ["Mia", "Nora"],
+                    "2027-01-05_PM_C": ["Nora"],
                     "2027-01-05_PM_N": ["Mia"],
                     "2027-01-05_EVE_C": ["Mia"],
                     "2027-01-06_AM_C": ["Aria"],
@@ -8031,6 +8059,313 @@ class TestFourWeekScopeRegression(unittest.TestCase):
                     dlg.close()
             finally:
                 win.close()
+
+    def test_v11_audit_p0_p1_p2_remediations(self):
+        from PySide6 import QtCore, QtWidgets
+        from dental_scheduler.models import (
+            AppState,
+            Assistant,
+            ClinicSession,
+            DoctorRule,
+            add_clinic_session,
+            compute_assistant_week_quota,
+            confirm_date_closed,
+            finalize_month_state,
+            set_clinic_cancelled,
+            set_national_holiday,
+            set_week_locked,
+            state_path_for_month,
+        )
+        from dental_scheduler.print_sheet import build_weekly_sheet_data, export_weeks_pdf
+        from dental_scheduler.qt_ui.dialogs import ClinicEditorDialog, DayClinicsDialog
+        from dental_scheduler.qt_ui.main_window import MainWindow
+        from dental_scheduler.solver import (
+            check_manual_assignment,
+            evaluate_manual_clinic_assignment,
+            rebuild_result_after_manual_edits,
+            suggest_manual_clinics_for_assistant,
+            validate_locks,
+        )
+        from dental_scheduler.ui.main_window import DentalSchedulerApp
+        from dental_scheduler.ui.dialogs import ClinicEditorDialog as TkClinicEditorDialog, DayClinicsDialog as TkDayClinicsDialog
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # P0-1: Qt restore blocked for cancelled Sunday & Saturday EVE; Sat AM restore works; active_clinics/print exclude them
+            win = MainWindow(state_dir=root, auto_solve_on_empty=False, show_error_popup=False)
+            try:
+                sun_c = ClinicSession(id="2027-01-10_AM_C", date="2027-01-10", period="AM", doctor_code="C", start_time="09:00", end_time="12:00", cancelled=True)
+                sat_eve_c = ClinicSession(id="2027-01-09_EVE_C", date="2027-01-09", period="EVE", doctor_code="C", start_time="18:00", end_time="21:00", cancelled=True)
+                sat_am_c = win.state.get_clinic("2027-01-09_AM_C")
+                assert sat_am_c is not None
+                sat_am_c.cancelled = True
+                win.state.clinics.extend([sun_c, sat_eve_c])
+
+                with self.assertRaises(ValueError):
+                    set_clinic_cancelled(win.state, sun_c, False)
+                with self.assertRaises(ValueError):
+                    set_clinic_cancelled(win.state, sat_eve_c, False)
+                self.assertTrue(sun_c.cancelled)
+                self.assertTrue(sat_eve_c.cancelled)
+
+                dlg_sun = DayClinicsDialog(win, "2027-01-10", win.state, None, lambda _: None)
+                try:
+                    dlg_sun._toggle_cancel_clinic(sun_c)
+                    self.assertTrue(sun_c.cancelled)
+                finally:
+                    dlg_sun.close()
+
+                dlg_sat = DayClinicsDialog(win, "2027-01-09", win.state, None, lambda _: None)
+                try:
+                    dlg_sat._toggle_cancel_clinic(sat_eve_c)
+                    self.assertTrue(sat_eve_c.cancelled)
+                    dlg_sat._toggle_cancel_clinic(sat_am_c)
+                    self.assertFalse(sat_am_c.cancelled)
+                finally:
+                    dlg_sat.close()
+
+                ed_eve = ClinicEditorDialog(win, win.state, None, lambda _: None, clinic=sat_eve_c)
+                try:
+                    ed_eve._toggle_cancel()
+                    self.assertTrue(sat_eve_c.cancelled)
+                finally:
+                    ed_eve.close()
+
+                # In-memory rogue non-cancelled Saturday EVE is excluded from active_clinics() and print_sheet
+                sat_eve_c.cancelled = False
+                self.assertNotIn(sat_eve_c, win.state.active_clinics())
+                wdata = build_weekly_sheet_data(win.state, None, "2027-01-03")
+                self.assertFalse(wdata["sat_has_eve"])
+                sat_eve_c.cancelled = True
+                win.state.clinics = [c for c in win.state.clinics if c not in (sun_c, sat_eve_c)]
+
+                # P2-3: apply_manual_result rolls back cleanly if save_current_state fails
+                res_bad_save = rebuild_result_after_manual_edits(win.state, None, {})
+                res_bad_save.solve_mode = "manual"
+                old_res = win.result
+                orig_save = win.save_current_state
+                win.save_current_state = lambda: False  # type: ignore[method-assign]
+                try:
+                    self.assertFalse(win.apply_manual_result(res_bad_save))
+                    self.assertIs(win.result, old_res)
+                finally:
+                    win.save_current_state = orig_save  # type: ignore[method-assign]
+
+                # P2-4: wait_for_solve repeated timeouts leave 0 leaked children & cancel button exists
+                win._is_solving = True
+                before_children = len(win.children())
+                for _ in range(3):
+                    self.assertFalse(win.wait_for_solve(timeout_ms=10))
+                app.processEvents()
+                self.assertEqual(len(win.children()), before_children)
+                win._is_solving = False
+            finally:
+                win.close()
+
+            # P0-2: Legacy Tk guards corrupt file preservation, finalized lock, and disallowed slot block
+            bad_path = root / "corrupt_tk.json"
+            bad_path.write_text("{corrupt-json", encoding="utf-8")
+            tk_app = DentalSchedulerApp(state_path=bad_path, auto_solve_on_empty=True)
+            try:
+                self.assertEqual(tk_app._corrupt_file_guard, bad_path)
+                self.assertFalse(tk_app.save_current_state())
+                self.assertEqual(bad_path.read_text(encoding="utf-8"), "{corrupt-json")
+                tk_app.state.finalized = True
+                with self.assertRaises(ValueError):
+                    set_clinic_cancelled(tk_app.state, tk_app.state.clinics[0], True)
+            finally:
+                try:
+                    tk_app.root.destroy()
+                except Exception:
+                    pass
+            _ = TkClinicEditorDialog, TkDayClinicsDialog
+
+            # P1-1 & P1-4: Hard block can_evening=False, >3 clinics/day, and allow legal +1 over annual-reduced target
+            st1 = AppState(
+                year=2027,
+                month=1,
+                doctor_rules={
+                    "C": DoctorRule(code="C", name="張齡之", color="#2563EB", min_staff=1, desired_staff=1, min_independent=1),
+                },
+                assistants={
+                    "Aria": Assistant(name="Aria", qualified_doctors=["C"], is_independent=True, can_evening=False),
+                    "Mia": Assistant(name="Mia", qualified_doctors=["C"], is_independent=True, annual_leave_dates=["2027-01-08"]),
+                },
+            )
+            add_clinic_session(st1, "2027-01-04", "AM", "C", "08:00", "09:00")
+            c_am2 = add_clinic_session(st1, "2027-01-04", "AM", "C", "10:00", "11:00")
+            c_am2.id = "2027-01-04_AM2_C"
+            add_clinic_session(st1, "2027-01-04", "PM", "C", "13:00", "14:00")
+            add_clinic_session(st1, "2027-01-04", "EVE", "C", "18:00", "19:00")
+            ev_eve = evaluate_manual_clinic_assignment(st1, "2027-01-04_EVE_C", "Aria", {})
+            self.assertTrue(ev_eve["hard_blocked"])
+            self.assertFalse(ev_eve["can_add"])
+            with self.assertRaises(ValueError):
+                rebuild_result_after_manual_edits(st1, None, {"2027-01-04_EVE_C": ["Aria"]}, target_week_keys=["2027-01-03"])
+
+            four_map = {
+                "2027-01-04_AM_C": ["Mia"],
+                "2027-01-04_AM2_C": ["Mia"],
+                "2027-01-04_PM_C": ["Mia"],
+                "2027-01-04_EVE_C": ["Mia"],
+            }
+            ev_4th = evaluate_manual_clinic_assignment(st1, "2027-01-04_EVE_C", "Mia", four_map)
+            self.assertTrue(ev_4th["hard_blocked"])
+            with self.assertRaises(ValueError):
+                rebuild_result_after_manual_edits(st1, None, four_map, target_week_keys=["2027-01-03"])
+            self.assertTrue(any("當日診數上限" in w for w in check_manual_assignment(st1, "2027-01-04_EVE_C", "Mia", four_map)))
+            for cl in st1.clinics:
+                cl.locked_assistants = ["Mia"]
+            self.assertTrue(any("當日診數上限" in cf.reason for cf in validate_locks(st1)))
+            for cl in st1.clinics:
+                cl.locked_assistants = []
+            res_cap = solve_schedule(st1, time_limit_sec=5.0, solve_mode="diagnostic", target_week_keys=["2027-01-03"])
+            mia_day = sum(1 for cid, names in res_cap.clinic_assignments.items() if cid.startswith("2027-01-04_") and "Mia" in names)
+            self.assertLessEqual(mia_day, 3)
+
+            # Legal +1 over annual-leave-reduced target (Mia target=10 -> 11 <= 12) is allowed in manual rebuild
+            add_clinic_session(st1, "2027-01-05", "AM", "C", "09:00", "12:00")
+            add_clinic_session(st1, "2027-01-05", "PM", "C", "14:00", "17:00")
+            add_clinic_session(st1, "2027-01-06", "AM", "C", "09:00", "12:00")
+            add_clinic_session(st1, "2027-01-06", "PM", "C", "14:00", "17:00")
+            add_clinic_session(st1, "2027-01-07", "AM", "C", "09:00", "12:00")
+            add_clinic_session(st1, "2027-01-07", "PM", "C", "14:00", "17:00")
+            add_clinic_session(st1, "2027-01-09", "AM", "C", "09:00", "12:00")
+            add_clinic_session(st1, "2027-01-09", "PM", "C", "14:00", "17:00")
+            legal_11 = {
+                "2027-01-04_AM_C": ["Mia"],
+                "2027-01-04_AM2_C": ["Mia"],
+                "2027-01-04_PM_C": ["Mia"],
+                "2027-01-05_AM_C": ["Mia"],
+                "2027-01-05_PM_C": ["Mia"],
+                "2027-01-06_AM_C": ["Mia"],
+                "2027-01-06_PM_C": ["Mia"],
+                "2027-01-07_AM_C": ["Mia"],
+                "2027-01-07_PM_C": ["Mia"],
+                "2027-01-09_AM_C": ["Mia"],
+                "2027-01-09_PM_C": ["Mia"],
+            }
+            res_11 = rebuild_result_after_manual_edits(st1, None, legal_11, target_week_keys=["2027-01-03"])
+            mia_row = next(r for r in res_11.weekly_quota_rows if r["assistant_name"] == "Mia" and r["week_key"] == "2027-01-03")
+            self.assertEqual(mia_row["actual_clinics"], 11)
+            self.assertEqual(mia_row["delta"], 1)
+
+            # P2-2: export_weeks_pdf rejects stale result by default
+            st1.clinics[0].start_time = "08:15"
+            with self.assertRaises(ValueError):
+                export_weeks_pdf(st1, res_11, root / "stale_blocked.pdf", week_keys=["2027-01-03"])
+
+            # P1-2: Cross-month custom holiday symmetry (2026-12-31 set only in 2026-12)
+            dec_st = AppState(year=2026, month=12, assistants={"Aria": Assistant(name="Aria", qualified_doctors=["C"], is_independent=True)})
+            set_national_holiday(dec_st, "2026-12-31", True, label="自訂年末假")
+            jan_st = AppState(year=2027, month=1, holiday_dates={}, national_holidays=[], assistants={"Aria": Assistant(name="Aria", qualified_doctors=["C"], is_independent=True)})
+            jan_st.holiday_dates.pop("2026-12-31", None)
+            q_dec = compute_assistant_week_quota(dec_st, "Aria", "2026-12-27", adjacent_states=[jan_st])
+            q_jan = compute_assistant_week_quota(jan_st, "Aria", "2026-12-27", adjacent_states=[dec_st])
+            self.assertEqual(q_dec.holiday_credit, 2)
+            self.assertEqual(q_jan.holiday_credit, 2)
+            self.assertEqual(q_dec.required_clinics, q_jan.required_clinics)
+
+            # P1-5: Partial-week result shortfall totals stay identical across MainWindow, ScheduleTab & GapsTab
+            win_pw = MainWindow(state_dir=root / "pw", auto_solve_on_empty=False, show_error_popup=False)
+            try:
+                res_pw = solve_schedule(win_pw.state, time_limit_sec=6.0, solve_mode="diagnostic", target_week_keys=["2027-01-03"])
+                win_pw.apply_manual_result(res_pw)
+                win_pw.tabs.setCurrentWidget(win_pw.schedule_tab)
+                win_pw.gaps_tab.refresh()
+                badge_txt = win_pw.summary_badge.text()
+                sched_txt = win_pw.schedule_tab.manual_shortfall_lbl.text()
+                gaps_txt = win_pw.gaps_tab.kpi_labels["shortfalls"].text()
+                from dental_scheduler.solver import compute_shortfall_totals
+                exp_c, exp_r = compute_shortfall_totals(res_pw.weekly_quota_rows)
+                if exp_c > 0:
+                    self.assertIn(f"週差額：{exp_c} 班（{exp_r} 人週）", badge_txt)
+                    self.assertIn(f"週差額：{exp_c} 班（{exp_r} 人週）", sched_txt)
+                    self.assertEqual(gaps_txt, f"{exp_c} 班（{exp_r} 筆）")
+                else:
+                    self.assertIn("週差額：0 班", badge_txt)
+                    self.assertIn("週差額：0 班", sched_txt)
+                    self.assertEqual(gaps_txt, "0 班")
+            finally:
+                win_pw.close()
+
+            # P1-3: Diagnostic mode with 6 open available days (> rem_mwd=5) enforces >= 5 worked days & stays feasible,
+            # and external load leaving rem_cap_wk=1 stays feasible in both formal and diagnostic.
+            st_p13 = TestWeekly12SpecAcceptance._build_complete_sun_sat_state(
+                ["2027-01-03"], ["Aria"], clinics_per_day=3, desired_staff=1, min_staff=1
+            )
+            set_week_locked(st_p13, "2027-01-03", True)
+            res_p13_diag = solve_schedule(
+                st_p13, time_limit_sec=6.0, solve_mode="diagnostic", target_week_keys=["2027-01-03"]
+            )
+            self.assertTrue(res_p13_diag.has_incumbent)
+            worked_dates_p13 = {
+                s["date"] for s in res_p13_diag.assistant_stats["Aria"].shifts if s.get("task_type") == "clinic"
+            }
+            self.assertEqual(len(worked_dates_p13), 5)
+
+            st_ext_dec = AppState(
+                year=2026,
+                month=12,
+                doctor_rules=st_p13.doctor_rules,
+                assistants={"Aria": Assistant(name="Aria", qualified_doctors=["K", "C", "N", "I", "P"], is_independent=True, weekly_target_clinics=12)},
+            )
+            ext_slots_11 = [
+                ("2026-12-28", "AM", "K", "09:00", "12:00"),
+                ("2026-12-28", "PM", "I", "14:00", "16:30"),
+                ("2026-12-28", "EVE", "C", "18:00", "21:00"),
+                ("2026-12-29", "AM", "K", "09:00", "12:00"),
+                ("2026-12-29", "PM", "I", "14:00", "16:30"),
+                ("2026-12-30", "AM", "K", "09:00", "12:00"),
+                ("2026-12-30", "PM", "I", "14:00", "16:30"),
+                ("2026-12-31", "AM", "K", "09:00", "12:00"),
+                ("2026-12-31", "PM", "I", "14:00", "16:30"),
+            ]
+            ext_asgn = {}
+            for d_s, per, doc, s_t, e_t in ext_slots_11:
+                c_ext = add_clinic_session(st_ext_dec, d_s, per, doc, s_t, e_t)
+                ext_asgn[c_ext.id] = ["Aria"]
+            st_ext_dec.last_result = {"clinic_assignments": ext_asgn, "role_assignments": {}}
+
+            st_ext_jan = AppState(
+                year=2027,
+                month=1,
+                pending_dates=[],
+                holiday_dates={"2027-01-01": "元旦"},
+                doctor_rules={
+                    "K": DoctorRule(code="K", name="郭俊良", color="#15803D", min_staff=1, desired_staff=1, min_independent=1),
+                },
+                assistants={
+                    "Aria": Assistant(
+                        name="Aria",
+                        qualified_doctors=["K"],
+                        is_independent=True,
+                        weekly_target_clinics=12,
+                        scheduled_off_dates=["2027-01-01"],
+                    )
+                },
+            )
+            for ck in list(st_ext_jan.counting_rules.keys()):
+                if ck.endswith("_confirmed"):
+                    st_ext_jan.counting_rules[ck] = True
+            for closed_d in ("2026-12-28", "2026-12-29", "2026-12-30", "2026-12-31", "2027-01-01"):
+                confirm_date_closed(st_ext_jan, closed_d, True)
+            add_clinic_session(st_ext_jan, "2027-01-02", "AM", "K", "09:00", "12:00")
+            set_week_locked(st_ext_jan, "2026-12-27", True)
+            for md_name in ("formal", "diagnostic"):
+                r_ext1 = solve_schedule(
+                    st_ext_jan,
+                    time_limit_sec=6.0,
+                    solve_mode=md_name,
+                    target_week_keys=["2026-12-27"],
+                    adjacent_states=[st_ext_dec],
+                )
+                self.assertTrue(r_ext1.has_incumbent, f"{md_name}: {r_ext1.status_label}")
+                self.assertEqual(r_ext1.clinic_assignments.get("2027-01-02_AM_K"), ["Aria"])
+                if md_name == "formal":
+                    self.assertTrue(r_ext1.formal_passed, r_ext1.formal_status_message)
 
 
 if __name__ == "__main__":

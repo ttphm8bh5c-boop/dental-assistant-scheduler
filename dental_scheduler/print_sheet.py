@@ -21,7 +21,9 @@ from dental_scheduler.models import (
     default_target_week_keys,
     format_doctor_display,
     format_week_label,
+    is_clinic_slot_allowed,
     is_week_data_complete,
+    resolve_holidays_for_week,
     sync_national_holidays,
     week_dates_sun_sat,
     week_end_saturday,
@@ -297,12 +299,13 @@ def build_weekly_sheet_data(
 
     data_complete, missing_dates = is_week_data_complete(state, wk)
 
-    all_holidays = set(sync_national_holidays(state))
+    hol_map = resolve_holidays_for_week(state, wk, adjacent_states=adjacent_states)
+    all_holidays = set(hol_map.keys())
     holidays_in_week: list[str] = []
     for d_iso in sun_sat:
-        if d_iso in all_holidays:
+        if d_iso in hol_map:
             d_obj = dt.date.fromisoformat(d_iso)
-            lbl = str(state.holiday_dates.get(d_iso, "國定假日") or "國定假日").strip()
+            lbl = str(hol_map[d_iso] or "國定假日").strip()
             holidays_in_week.append(f"{d_obj.month}/{d_obj.day} {lbl}")
 
     # Badges
@@ -318,20 +321,14 @@ def build_weekly_sheet_data(
     doc_order = _collect_week_doctor_order(state, mon_sat_set)
     clinics_dpd: dict[tuple[str, str, str], Any] = {}
     for c in state.active_clinics():
-        if c.date in mon_sat_set:
+        if c.date in mon_sat_set and is_clinic_slot_allowed(c.date, c.period)[0]:
             clinics_dpd[(c.date, c.period, c.doctor_code)] = c
 
     gap_map = {g.task_id: g for g in (result.gaps if result else [])}
     clinic_assign = result.clinic_assignments if result else {}
 
     sat_date = mon_sat[-1]
-    sat_has_eve = any(
-        (sat_date, "EVE", dc) in clinics_dpd
-        for dc in doc_order
-    ) or any(
-        c.date == sat_date and c.period == "EVE"
-        for c in state.active_clinics()
-    )
+    sat_has_eve = False
 
     days_data: list[dict[str, Any]] = []
     for d_str in mon_sat:
@@ -490,7 +487,7 @@ def build_weekly_sheet_data(
         "cycle_label": cycle_label,
         "week_range_text": week_range_text,
         "week_label": week_label,
-        "sunday_note": "週日整天及週六晚診固定休（診次按週日～週六計算）",
+        "sunday_note": "週日固定休・週六晚診固定休（診次按週日～週六計算）",
         "doctor_legend": doctor_legend,
         "data_complete": data_complete,
         "missing_dates": list(missing_dates),
@@ -1402,7 +1399,7 @@ def export_weeks_pdf(
     output_path: Union[str, Path],
     week_keys: Optional[Iterable[Union[str, dt.date]]] = None,
     show_time_hints: bool = True,
-    allow_stale: bool = True,
+    allow_stale: bool = False,
     adjacent_states: Optional[list[AppState]] = None,
     week_indices: Optional[Iterable[Union[int, str, dt.date]]] = None,
 ) -> str:

@@ -604,18 +604,26 @@ class CalendarTab(tk.Frame):
         )
 
     def _open_single_clinic_editor(self, clinic: ClinicSession) -> None:
+        state = self.get_state()
+        if state.finalized:
+            messagebox.showinfo("已定案鎖死", "本月班表已定案鎖死，無法修改門診。", parent=self)
+            return
         ClinicEditorDialog(
             self,
-            state=self.get_state(),
+            state=state,
             result=self.get_result(),
             on_saved=self.on_state_changed,
             clinic=clinic,
         )
 
     def _open_add_clinic_dialog(self) -> None:
+        state = self.get_state()
+        if state.finalized:
+            messagebox.showinfo("已定案鎖死", "本月班表已定案鎖死，無法新增門診。", parent=self)
+            return
         ClinicEditorDialog(
             self,
-            state=self.get_state(),
+            state=state,
             result=self.get_result(),
             on_saved=self.on_state_changed,
             clinic=None,
@@ -1283,6 +1291,9 @@ class CalendarTab(tk.Frame):
 
     def _edit_selected_leave(self) -> None:
         state = self.get_state()
+        if state.finalized:
+            messagebox.showinfo("已定案鎖死", "本月班表已定案鎖死，無法編輯休假。", parent=self)
+            return
         name = self._selected_assistant_name
         asst = state.assistants.get(name)
         if asst and asst.leave_locked:
