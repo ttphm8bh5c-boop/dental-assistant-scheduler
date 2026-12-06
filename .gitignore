@@ -10,3 +10,7 @@ IMG_*.PNG
 IMG_*.png
 build/
 dist/
+!docs/*.pdf
+*.mp4
+*.srt
+!docs/*.srt
