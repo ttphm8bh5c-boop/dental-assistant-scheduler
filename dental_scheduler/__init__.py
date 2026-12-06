@@ -1,6 +1,6 @@
 """Dental Assistant Smart Scheduling System (Jan 2027)."""
 
-__version__ = "1.1"
+__version__ = "1.2"
 
 from dental_scheduler.exporter import export_schedule_to_excel
 from dental_scheduler.models import (
@@ -8,6 +8,8 @@ from dental_scheduler.models import (
     Assistant,
     CYCLE_ANCHOR_DATE,
     ClinicSession,
+    DEFAULT_ASSISTANT_PIN,
+    DEFAULT_LEADER_PIN,
     DEFAULT_PERIOD_TIMES,
     DEFAULT_STATE_PATH,
     DOCTORS,
@@ -129,6 +131,8 @@ __all__ = [
     "PERIODS",
     "PERIOD_LABELS",
     "DEFAULT_PERIOD_TIMES",
+    "DEFAULT_ASSISTANT_PIN",
+    "DEFAULT_LEADER_PIN",
     "DEFAULT_STATE_PATH",
     "K_PM_START_PRESETS",
     "DOCTOR_CODE_ALIASES",

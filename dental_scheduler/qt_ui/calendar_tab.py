@@ -523,9 +523,30 @@ class CalendarTab(QtWidgets.QWidget):
         row1.addWidget(btn_add)
         bar_lay.addLayout(row1)
 
+        counts_row = QtWidgets.QHBoxLayout()
+        counts_row.setContentsMargins(0, 0, 0, 0)
+        counts_row.setSpacing(6)
+
         self.doc_counts_w = QtWidgets.QWidget()
         self.doc_counts_lay = _FlowLayout(self.doc_counts_w, margin=0, h_spacing=5, v_spacing=3)
-        bar_lay.addWidget(self.doc_counts_w)
+        counts_row.addWidget(self.doc_counts_w, 1)
+
+        self.team_leave_summary_btn = QtWidgets.QPushButton("👥 助理登記已鎖 0/0 人｜排休 0 天｜特休 0 天")
+        self.team_leave_summary_btn.setMinimumWidth(0)
+        self.team_leave_summary_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.team_leave_summary_btn.setToolTip("點擊切換至助理排假月曆，檢視全員排休／特休登記與鎖定狀態")
+        self.team_leave_summary_btn.setStyleSheet(
+            "QPushButton { background:#F1F5F9; color:#334155; border:1px solid #CBD5E1; "
+            "font-size:8.2pt; font-weight:700; padding:2px 8px; border-radius:10px; }"
+            "QPushButton:hover { background:#E0F2FE; border-color:#0284C7; color:#0369A1; }"
+        )
+        self.team_leave_summary_btn.clicked.connect(lambda: self.set_calendar_mode("assistant"))
+        counts_row.addWidget(
+            self.team_leave_summary_btn,
+            0,
+            QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter,
+        )
+        bar_lay.addLayout(counts_row)
         p_lay.addWidget(bar)
 
         # Horizontal Splitter: Left 7-Col Grid + Right Day Detail Panel
@@ -694,17 +715,37 @@ class CalendarTab(QtWidgets.QWidget):
         r1.addStretch(1)
         c_outer.addLayout(r1)
 
-        # Assistant Cycle Lock Status Strip (Gray = completed & locked, Black = incomplete/unlocked)
-        chip_row = QtWidgets.QHBoxLayout()
-        chip_row.setContentsMargins(0, 0, 0, 0)
-        chip_row.setSpacing(6)
-        chip_lbl = QtWidgets.QLabel("選假進度（黑字待選／灰字已鎖）：")
-        chip_lbl.setStyleSheet("font-size:8.2pt; font-weight:700; color:#475569;")
-        chip_row.addWidget(chip_lbl, 0, QtCore.Qt.AlignmentFlag.AlignTop)
+        # Assistant Cycle Lock Status Strip (Unlocked/Black on top, Locked/Gray below)
+        chip_stack = QtWidgets.QVBoxLayout()
+        chip_stack.setContentsMargins(0, 0, 0, 0)
+        chip_stack.setSpacing(3)
+
+        self._unlocked_chip_row_widget = QtWidgets.QWidget()
+        unlocked_row = QtWidgets.QHBoxLayout(self._unlocked_chip_row_widget)
+        unlocked_row.setContentsMargins(0, 0, 0, 0)
+        unlocked_row.setSpacing(6)
+        unlocked_lbl = QtWidgets.QLabel("⏳ 未鎖定（黑字）：")
+        unlocked_lbl.setStyleSheet("font-size:8.2pt; font-weight:700; color:#0F172A;")
+        unlocked_row.addWidget(unlocked_lbl, 0, QtCore.Qt.AlignmentFlag.AlignTop)
         self.assistant_chip_host = QtWidgets.QWidget()
-        self.assistant_chip_lay = _FlowLayout(self.assistant_chip_host, margin=0, h_spacing=4, v_spacing=3)
-        chip_row.addWidget(self.assistant_chip_host, 1)
-        c_outer.addLayout(chip_row)
+        self.assistant_unlocked_chip_lay = _FlowLayout(self.assistant_chip_host, margin=0, h_spacing=4, v_spacing=3)
+        self.assistant_chip_lay = self.assistant_unlocked_chip_lay
+        unlocked_row.addWidget(self.assistant_chip_host, 1)
+        chip_stack.addWidget(self._unlocked_chip_row_widget)
+
+        self._locked_chip_row_widget = QtWidgets.QWidget()
+        locked_row = QtWidgets.QHBoxLayout(self._locked_chip_row_widget)
+        locked_row.setContentsMargins(0, 0, 0, 0)
+        locked_row.setSpacing(6)
+        locked_lbl = QtWidgets.QLabel("🔒 已鎖定（灰字）：")
+        locked_lbl.setStyleSheet("font-size:8.2pt; font-weight:700; color:#64748B;")
+        locked_row.addWidget(locked_lbl, 0, QtCore.Qt.AlignmentFlag.AlignTop)
+        self.assistant_locked_chip_host = QtWidgets.QWidget()
+        self.assistant_locked_chip_lay = _FlowLayout(self.assistant_locked_chip_host, margin=0, h_spacing=4, v_spacing=3)
+        locked_row.addWidget(self.assistant_locked_chip_host, 1)
+        chip_stack.addWidget(self._locked_chip_row_widget)
+
+        c_outer.addLayout(chip_stack)
 
         # Row 2: 4-Week Cycle Lock (Leader) + Jump Schedule / Print Preview + Demo Leave actions
         r2 = QtWidgets.QHBoxLayout()
@@ -751,6 +792,41 @@ class CalendarTab(QtWidgets.QWidget):
 
         c_outer.addLayout(r2)
         p_lay.addWidget(ctrl_card)
+
+        # Compact Team Leave Overview Table (glanceable 4-col status for all regular active assistants)
+        self.team_leave_overview_table = QtWidgets.QTableWidget(0, 4)
+        self.team_leave_overview_table.setHorizontalHeaderLabels(
+            ["助理姓名", "狀態", "🟣 紫色排休", "🔴 紅色特休"]
+        )
+        self.team_leave_overview_table.setMinimumWidth(0)
+        self.team_leave_overview_table.setMinimumHeight(72)
+        self.team_leave_overview_table.setMaximumHeight(132)
+        self.team_leave_overview_table.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
+        self.team_leave_overview_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.team_leave_overview_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.team_leave_overview_table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+        self.team_leave_overview_table.setAlternatingRowColors(True)
+        self.team_leave_overview_table.verticalHeader().setVisible(False)
+        self.team_leave_overview_table.verticalHeader().setDefaultSectionSize(22)
+        self.team_leave_overview_table.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.team_leave_overview_table.setTextElideMode(QtCore.Qt.TextElideMode.ElideRight)
+        self.team_leave_overview_table.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.team_leave_overview_table.setHorizontalScrollMode(QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel)
+        overview_hdr = self.team_leave_overview_table.horizontalHeader()
+        overview_hdr.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        overview_hdr.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        overview_hdr.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.Interactive)
+        overview_hdr.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeMode.Interactive)
+        overview_hdr.setStretchLastSection(True)
+        self.team_leave_overview_table.setColumnWidth(2, 260)
+        self.team_leave_overview_table.setColumnWidth(3, 240)
+        self.team_leave_overview_table.cellClicked.connect(self._on_team_overview_cell_clicked)
+        self.team_leave_overview_table.cellActivated.connect(self._on_team_overview_cell_activated)
+        self.team_leave_overview_table.cellDoubleClicked.connect(self._on_team_overview_cell_activated)
+        p_lay.addWidget(self.team_leave_overview_table)
 
         self.leave_mode_banner = QtWidgets.QLabel("")
         self.leave_mode_banner.setWordWrap(True)
@@ -1545,12 +1621,19 @@ class CalendarTab(QtWidgets.QWidget):
     # ------------------------------------------------------------------
     def _refresh_assistant_combo(self) -> None:
         state = self.get_state()
-        active_list = state.active_assistants()
+        c_idx = max(1, int(self._active_cycle or 1))
+        active_list = sorted(
+            state.active_assistants(),
+            key=lambda a: (
+                2
+                if getattr(a, "is_trainee", False)
+                else (1 if is_assistant_cycle_locked(state, a.name, c_idx) else 0)
+            ),
+        )
         active_names = [a.name for a in active_list]
         if self._selected_assistant_name not in active_names:
             self._selected_assistant_name = active_names[0] if active_names else ""
 
-        c_idx = max(1, int(self._active_cycle or 1))
         self.assistant_combo.blockSignals(True)
         self.assistant_combo.clear()
         cur_locked = False
@@ -1580,16 +1663,20 @@ class CalendarTab(QtWidgets.QWidget):
         )
         self.assistant_combo.blockSignals(False)
         self._refresh_assistant_status_chips()
+        self._refresh_team_leave_overview()
 
     def _refresh_assistant_status_chips(self) -> None:
-        """Render assistant cycle-lock pills: GRAY (#94A3B8) if completed & locked, BLACK (#0F172A) if not."""
-        if not hasattr(self, "assistant_chip_lay"):
+        """Render assistant cycle-lock pills: unlocked BLACK (#0F172A) on top, locked GRAY (#94A3B8) below."""
+        if not hasattr(self, "assistant_unlocked_chip_lay") or not hasattr(self, "assistant_locked_chip_lay"):
             return
         state = self.get_state()
         c_idx = max(1, int(self._active_cycle or 1))
-        clear_layout(self.assistant_chip_lay)
+        clear_layout(self.assistant_unlocked_chip_lay)
+        clear_layout(self.assistant_locked_chip_lay)
         self._assistant_status_chips.clear()
 
+        unlocked_cnt = 0
+        locked_cnt = 0
         for a in state.active_assistants():
             if getattr(a, "is_trainee", False):
                 continue
@@ -1613,8 +1700,146 @@ class CalendarTab(QtWidgets.QWidget):
                 + ("已完成 4 週排休並鎖定（灰字）" if locked_a else f"已選 {done_wks}/{total_wks} 週排休，尚未鎖定（黑字）")
             )
             btn.clicked.connect(lambda _chk=False, nm=a.name: self.select_assistant(nm))
-            self.assistant_chip_lay.addWidget(btn)
+            if locked_a:
+                self.assistant_locked_chip_lay.addWidget(btn)
+                locked_cnt += 1
+            else:
+                self.assistant_unlocked_chip_lay.addWidget(btn)
+                unlocked_cnt += 1
             self._assistant_status_chips[a.name] = btn
+
+        self._unlocked_chip_row_widget.setVisible(unlocked_cnt > 0)
+        self._locked_chip_row_widget.setVisible(locked_cnt > 0)
+
+    def _refresh_team_leave_overview(self) -> None:
+        """Refresh the compact team leave overview table and Doctor-page summary pill."""
+        state = self.get_state()
+        c_idx = max(1, int(self._active_cycle or 1))
+        c_start, c_end = cycle_date_range(c_idx)
+        c_start_str, c_end_str = c_start.isoformat(), c_end.isoformat()
+
+        regular_assistants = sorted(
+            [a for a in state.active_assistants() if not getattr(a, "is_trainee", False)],
+            key=lambda a: is_assistant_cycle_locked(state, a.name, c_idx),
+        )
+
+        locked_count = 0
+        total_sched_days = 0
+        total_annual_days = 0
+
+        if hasattr(self, "team_leave_overview_table"):
+            tbl = self.team_leave_overview_table
+            tbl.blockSignals(True)
+            tbl.setRowCount(len(regular_assistants))
+            selected_row = -1
+            for row, a in enumerate(regular_assistants):
+                locked_a = is_assistant_cycle_locked(state, a.name, c_idx)
+                if locked_a:
+                    locked_count += 1
+                sched_dates = sorted(
+                    d for d in a.scheduled_off_dates if c_start_str <= d <= c_end_str
+                )
+                annual_dates = sorted(
+                    d for d in a.annual_leave_dates if c_start_str <= d <= c_end_str
+                )
+                total_sched_days += len(sched_dates)
+                total_annual_days += len(annual_dates)
+
+                if a.name == self._selected_assistant_name:
+                    selected_row = row
+
+                it_name = QtWidgets.QTableWidgetItem(a.name)
+                it_name.setData(QtCore.Qt.ItemDataRole.UserRole, a.name)
+                f_bold = it_name.font()
+                f_bold.setBold(True)
+                it_name.setFont(f_bold)
+                it_name.setForeground(
+                    QtGui.QBrush(QtGui.QColor("#94A3B8" if locked_a else "#0F172A"))
+                )
+
+                status_text = "🔒 已鎖定" if locked_a else "⏳ 未鎖定"
+                it_status = QtWidgets.QTableWidgetItem(status_text)
+                it_status.setForeground(
+                    QtGui.QBrush(QtGui.QColor("#64748B" if locked_a else "#B45309"))
+                )
+
+                sched_list = "、".join(format_short_date(d) for d in sched_dates)
+                if locked_a and len(sched_dates) < 4:
+                    sched_text = f"{len(sched_dates)}/4（未選滿）" + (
+                        f"｜{sched_list}" if sched_list else ""
+                    )
+                    sched_fg = "#B91C1C"
+                elif sched_dates:
+                    sched_text = f"{len(sched_dates)}/4｜{sched_list}"
+                    sched_fg = "#6D28D9" if len(sched_dates) >= 4 else "#334155"
+                else:
+                    sched_text = "0/4｜無"
+                    sched_fg = "#64748B"
+                it_sched = QtWidgets.QTableWidgetItem(sched_text)
+                it_sched.setForeground(QtGui.QBrush(QtGui.QColor(sched_fg)))
+                it_sched.setToolTip(sched_text)
+
+                if annual_dates:
+                    ann_list = "、".join(format_short_date(d) for d in annual_dates)
+                    ann_text = f"{len(annual_dates)} 天｜{ann_list}"
+                    ann_fg = "#B91C1C"
+                else:
+                    ann_text = "—"
+                    ann_fg = "#94A3B8"
+                it_ann = QtWidgets.QTableWidgetItem(ann_text)
+                it_ann.setForeground(QtGui.QBrush(QtGui.QColor(ann_fg)))
+                it_ann.setToolTip(ann_text)
+
+                tbl.setItem(row, 0, it_name)
+                tbl.setItem(row, 1, it_status)
+                tbl.setItem(row, 2, it_sched)
+                tbl.setItem(row, 3, it_ann)
+
+            if selected_row >= 0:
+                tbl.selectRow(selected_row)
+            else:
+                tbl.clearSelection()
+            tbl.blockSignals(False)
+        else:
+            for a in regular_assistants:
+                if is_assistant_cycle_locked(state, a.name, c_idx):
+                    locked_count += 1
+                total_sched_days += sum(
+                    1 for d in a.scheduled_off_dates if c_start_str <= d <= c_end_str
+                )
+                total_annual_days += sum(
+                    1 for d in a.annual_leave_dates if c_start_str <= d <= c_end_str
+                )
+
+        if hasattr(self, "team_leave_summary_btn"):
+            self.team_leave_summary_btn.setText(
+                f"👥 助理登記已鎖 {locked_count}/{len(regular_assistants)} 人｜"
+                f"排休 {total_sched_days} 天｜特休 {total_annual_days} 天"
+            )
+
+    def _on_team_overview_cell_clicked(self, row: int, _col: int) -> None:
+        item = self.team_leave_overview_table.item(row, 0)
+        if item is not None:
+            name = item.data(QtCore.Qt.ItemDataRole.UserRole) or item.text()
+            if name:
+                self.select_assistant(str(name))
+
+    def _on_team_overview_cell_activated(self, row: int, _col: int) -> None:
+        tbl = self.team_leave_overview_table
+        it_name = tbl.item(row, 0)
+        if it_name is None:
+            return
+        name = str(it_name.data(QtCore.Qt.ItemDataRole.UserRole) or it_name.text())
+        self.select_assistant(name)
+        status_txt = tbl.item(row, 1).text() if tbl.item(row, 1) else ""
+        sched_txt = tbl.item(row, 2).text() if tbl.item(row, 2) else ""
+        ann_txt = tbl.item(row, 3).text() if tbl.item(row, 3) else ""
+        if popups_enabled(self):
+            QtWidgets.QMessageBox.information(
+                self,
+                f"{name} 休假明細",
+                f"助理：{name}\n狀態：{status_txt}\n排休：{sched_txt}\n特休：{ann_txt}",
+            )
 
     def _on_assistant_combo_changed(self, idx: int) -> None:
         if idx < 0:
