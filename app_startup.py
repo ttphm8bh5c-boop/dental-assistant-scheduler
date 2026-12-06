@@ -20,6 +20,8 @@ ERROR_ALREADY_EXISTS = 183
 DEFAULT_MUTEX_NAME = "Local\\DentalAssistantScheduler_SingleInstance_v1"
 
 CHANGELOG_BULLETS: tuple[str, ...] = (
+    "• v1.2 導引式雙角色入口與密碼驗證：首頁「助理專用／排班 Leader 專用」分流、4/6 位數密碼登入、助理選單黑／灰顏色提示已鎖狀態",
+    "• v1.2 Leader 總覽排序與跨月同步：未鎖定助理置頂／已鎖定置底、助理鎖定後直回主頁、設定頁共用名單與密碼權威跨月自動同步",
     "• v1.1 排班演算法升級：強制每週必留至少 1 天排休（週一～六最多 5 個上班日）、Ruby／Lily 預設不上晚診週目標 10 診（0 天三班）",
     "• v1.1 人性化班型與體力保護：全面優先相連兩診（0 早＋晚拆班）、三診（早中晚）成對落在週一～五、禁止連續六診，三診隔天優先排休／次選午晚班",
     "• v1.1 特休固定 2 診與可排日過剩提醒：預設關閉 11 診但書，過剩 ≥ 2 診逐日點名可排日並建議協調特休人天（自動去重）",
@@ -210,7 +212,7 @@ class StartupSplashScreen(QtWidgets.QWidget):
         )
         body_lay.addWidget(self.subtitle_label, 0, QtCore.Qt.AlignmentFlag.AlignCenter)
 
-        self.meta_label = QtWidgets.QLabel("版本 1.1  ｜  作者：羅崇晉")
+        self.meta_label = QtWidgets.QLabel("版本 1.2  ｜  作者：羅崇晉")
         self.meta_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.meta_label.setStyleSheet(
             f'font-family: "{font_family}"; font-size: 9pt; color: #475569;'

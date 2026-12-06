@@ -27,7 +27,7 @@ if not defined ISCC_EXE if exist "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" 
 if not defined ISCC_EXE if exist "C:\Program Files\Inno Setup 6\ISCC.exe" set "ISCC_EXE=C:\Program Files\Inno Setup 6\ISCC.exe"
 
 if not defined ISCC_EXE (
-    echo [錯誤] 找不到 Inno Setup 6 (ISCC.exe)。
+    echo [錯誤] 找不到 Inno Setup 6 ISCC.exe。
     exit /b 1
 )
 
@@ -39,5 +39,5 @@ if errorlevel 1 (
 )
 
 echo.
-echo [完成] 已產生離線安裝檔：dist\installer\牙科助理排版安裝檔.exe
+echo [完成] 已產生離線安裝檔：dist\installer\牙科助理排版安裝檔_v1.2.exe
 endlocal
