@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 import datetime as dt
-from typing import Callable
+from pathlib import Path
+from typing import Callable, Optional
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from dental_scheduler.models import (
     AppState,
+    DEFAULT_PERIOD_TIMES,
     DOCTOR_ORDER,
-    month_days,
-    month_weeks_mon_sat,
+    confirm_date_closed,
+    cycle_date_range,
+    cycle_index_for_date,
+    date_data_status,
+    default_cycle_index_for_state,
+    format_clinic_staff_requirement,
+    format_doctor_display,
     set_doctor_day_shifts,
+    short_holiday_label,
+    week_workdates_mon_sat,
+    weeks_in_cycle,
 )
 from dental_scheduler.solver import ScheduleResult
 from .dialogs import DayClinicsDialog, DoctorEditorDialog
@@ -58,7 +68,9 @@ class _MaintDayCell(QtWidgets.QFrame):
 
 
 class DoctorMaintenanceTab(QtWidgets.QWidget):
-    """Tab 2: Pre-create future 1-3+ months, stamp doctor shifts, and mark doctor leaves."""
+    """Tab 2: 4-week rolling cycle Doctor Clinic Maintenance, shift stamping & leave marking."""
+
+    cycle_changed = QtCore.Signal(int)
 
     def __init__(
         self,
@@ -69,6 +81,8 @@ class DoctorMaintenanceTab(QtWidgets.QWidget):
         on_open_create_months: Callable[[], None],
         on_clinics_changed: Callable[[], None],
         on_open_day_changed: Callable[[bool], None],
+        on_save_default_template: Optional[Callable[[int], tuple[Path, int]]] = None,
+        on_apply_default_template: Optional[Callable[[int], int]] = None,
     ):
         super().__init__()
         self.get_state = get_state
@@ -78,8 +92,12 @@ class DoctorMaintenanceTab(QtWidgets.QWidget):
         self.on_open_create_months = on_open_create_months
         self.on_clinics_changed = on_clinics_changed
         self.on_open_day_changed = on_open_day_changed
+        self.on_save_default_template = on_save_default_template
+        self.on_apply_default_template = on_apply_default_template
 
         self._loaded_ym: tuple[int, int] = (0, 0)
+        self._active_cycle: int = 1
+        self._loaded_cycle: int = 0
         self._selected_doctor: str = "K"
         self._selected_stamp: str = "PM_EVE"
         self._doc_btns: dict[str, QtWidgets.QPushButton] = {}
@@ -96,31 +114,48 @@ class DoctorMaintenanceTab(QtWidgets.QWidget):
         root.setContentsMargins(6, 6, 6, 6)
         root.setSpacing(6)
 
-        # Top Bar
+        # Top Bar (2 compact rows so minimumSizeHint stays well under 1440 at 120% zoom)
         top_card = QtWidgets.QFrame()
         top_card.setObjectName("Card")
-        t_lay = QtWidgets.QHBoxLayout(top_card)
-        t_lay.setContentsMargins(10, 6, 10, 6)
-        t_lay.setSpacing(8)
+        t_outer = QtWidgets.QVBoxLayout(top_card)
+        t_outer.setContentsMargins(10, 6, 10, 6)
+        t_outer.setSpacing(5)
 
-        t_lbl = QtWidgets.QLabel("🗓️ 醫師門診維護 — 選擇月份：")
+        t_lay = QtWidgets.QHBoxLayout()
+        t_lay.setSpacing(6)
+
+        t_lbl = QtWidgets.QLabel("🗓️ 醫師門診維護 — 四週變形週期：")
         t_lbl.setObjectName("SectionTitle")
         t_lay.addWidget(t_lbl)
 
-        self.month_cb = QtWidgets.QComboBox()
-        self.month_cb.setMinimumWidth(140)
-        self.month_cb.currentIndexChanged.connect(self._on_month_selected)
-        t_lay.addWidget(self.month_cb)
+        self.btn_prev_cycle = QtWidgets.QPushButton("◀")
+        self.btn_prev_cycle.setFixedWidth(26)
+        self.btn_prev_cycle.setToolTip("切換上一四週週期")
+        self.btn_prev_cycle.clicked.connect(
+            lambda: self.set_active_cycle(max(1, self._active_cycle - 1), emit_signal=True)
+        )
+        t_lay.addWidget(self.btn_prev_cycle)
 
-        create_btn = QtWidgets.QPushButton("➕ 預建未來月份（1～3 個月）")
+        self.cycle_cb = QtWidgets.QComboBox()
+        self.cycle_cb.setMinimumWidth(160)
+        self.cycle_cb.setToolTip("切換四週變形班表週期（固定 4 週＝24 個週一～週六排診日）")
+        self.cycle_cb.currentIndexChanged.connect(self._on_cycle_combo_changed)
+        t_lay.addWidget(self.cycle_cb)
+
+        self.btn_next_cycle = QtWidgets.QPushButton("▶")
+        self.btn_next_cycle.setFixedWidth(26)
+        self.btn_next_cycle.setToolTip("切換下一四週週期")
+        self.btn_next_cycle.clicked.connect(
+            lambda: self.set_active_cycle(self._active_cycle + 1, emit_signal=True)
+        )
+        t_lay.addWidget(self.btn_next_cycle)
+
+        create_btn = QtWidgets.QPushButton("➕ 預建未來")
         create_btn.setObjectName("PrimaryBtn")
+        create_btn.setToolTip("預建未來月份／週期資料檔")
         create_btn.clicked.connect(self.on_open_create_months)
         t_lay.addWidget(create_btn)
 
-        t_lay.addSpacing(10)
-        self.counts_lay = QtWidgets.QHBoxLayout()
-        self.counts_lay.setSpacing(5)
-        t_lay.addLayout(self.counts_lay)
         t_lay.addStretch()
 
         lock_lbl = QtWidgets.QLabel("編輯保護：")
@@ -134,6 +169,11 @@ class DoctorMaintenanceTab(QtWidgets.QWidget):
         )
         self.edit_lock_switch.toggled.connect(self._on_edit_lock_toggled)
         t_lay.addWidget(self.edit_lock_switch)
+        t_outer.addLayout(t_lay)
+
+        self.counts_lay = QtWidgets.QHBoxLayout()
+        self.counts_lay.setSpacing(5)
+        t_outer.addLayout(self.counts_lay)
         root.addWidget(top_card)
 
         # Main Split: Left Tool Palette + Right 6-Col Solid-Grid Calendar
@@ -213,7 +253,7 @@ class DoctorMaintenanceTab(QtWidgets.QWidget):
             st_lay.addWidget(rb)
         l_lay.addWidget(stamp_box)
 
-        s3 = QtWidgets.QLabel("3️⃣ 依星期整月快速套用（單選一天）")
+        s3 = QtWidgets.QLabel("3️⃣ 依星期整週期快速套用（單選一天）")
         s3.setObjectName("SectionTitle")
         l_lay.addWidget(s3)
 
@@ -230,17 +270,32 @@ class DoctorMaintenanceTab(QtWidgets.QWidget):
         self.weekday_group.idToggled.connect(self._on_weekday_selected)
         l_lay.addLayout(wd_row)
 
-        self.batch_btn = QtWidgets.QPushButton("✅ 套用所有【週一】至整月")
+        self.batch_btn = QtWidgets.QPushButton("✅ 套用所有【週一】至本週期（4 週）")
         self.batch_btn.setObjectName("SuccessBtn")
         self.batch_btn.clicked.connect(self._batch_apply_weekdays)
         l_lay.addWidget(self.batch_btn)
 
-        self.clr_btn = QtWidgets.QPushButton("🗑️ 清空此醫師本月門診")
+        self.clr_btn = QtWidgets.QPushButton("🗑️ 清空此醫師本週期門診")
         self.clr_btn.setObjectName("DangerBtn")
         self.clr_btn.clicked.connect(self._clear_doctor_month)
         l_lay.addWidget(self.clr_btn)
 
-        tip = QtWidgets.QLabel("💡 關閉右上角「門診鎖定 🔒」後即可編輯\n💡 單擊日期：亮起開診／再點一次取消休診\n💡 雙擊日期：開啟單日細項（如修改 K 16:30）")
+        s4 = QtWidgets.QLabel("4️⃣ 預設醫師班表範本")
+        s4.setObjectName("SectionTitle")
+        l_lay.addWidget(s4)
+
+        self.btn_save_default_tpl = QtWidgets.QPushButton("📌 將本週期設為預設醫師班表")
+        self.btn_save_default_tpl.setObjectName("PrimaryBtn")
+        self.btn_save_default_tpl.setToolTip("將目前顯示的四週週期診次存成預設醫師班表，往後切換新週期或建立新月份時會自動帶入")
+        self.btn_save_default_tpl.clicked.connect(self._save_as_default_template)
+        l_lay.addWidget(self.btn_save_default_tpl)
+
+        self.btn_apply_default_tpl = QtWidgets.QPushButton("📋 帶入預設醫師班表至本週期")
+        self.btn_apply_default_tpl.setToolTip("以已儲存的預設醫師班表範本覆寫帶入至目前四週週期（保留各醫師最新預設時間規則）")
+        self.btn_apply_default_tpl.clicked.connect(self._apply_default_template)
+        l_lay.addWidget(self.btn_apply_default_tpl)
+
+        tip = QtWidgets.QLabel("💡 關閉右上角「門診鎖定 🔒」後即可編輯\n💡 單擊日期：亮起開診／再點一次取消休診\n💡 雙擊日期：開啟單日細項（如修改 Dr.K 16:30）")
         tip.setObjectName("MutedText")
         tip.setWordWrap(True)
         l_lay.addWidget(tip)
@@ -254,6 +309,8 @@ class DoctorMaintenanceTab(QtWidgets.QWidget):
 
         self.cal_banner = QtWidgets.QLabel("")
         self.cal_banner.setObjectName("SectionTitle")
+        self.cal_banner.setWordWrap(True)
+        self.cal_banner.setMinimumWidth(0)
         r_lay.addWidget(self.cal_banner)
 
         self.maint_lock_banner = QtWidgets.QLabel(
@@ -281,9 +338,59 @@ class DoctorMaintenanceTab(QtWidgets.QWidget):
         body.addWidget(right_card, 1)
         root.addLayout(body, 1)
 
-    def _rebuild_grid(self, year: int, month: int) -> None:
-        self._loaded_ym = (year, month)
-        weeks = month_weeks_mon_sat(year, month)
+    def get_active_cycle(self) -> int:
+        return self._active_cycle
+
+    def set_active_cycle(self, cycle_idx: int, emit_signal: bool = False) -> None:
+        """Switch DoctorMaintenanceTab strictly to the 4-week rolling cycle `cycle_idx` (24 Mon-Sat workdays)."""
+        c_idx = max(1, int(cycle_idx))
+        changed = c_idx != self._active_cycle
+        self._active_cycle = c_idx
+        if self._loaded_cycle != c_idx or not self._cells:
+            self._rebuild_grid(c_idx)
+        self._sync_cycle_selector()
+        self._refresh_doctor_buttons()
+        self._refresh_counts()
+        self._render_all_cells()
+        self._sync_lock_ui()
+        if emit_signal and changed:
+            self.cycle_changed.emit(c_idx)
+
+    def _sync_cycle_selector(self) -> None:
+        state = self.get_state()
+        cur_c = max(1, int(self._active_cycle or 1))
+        def_c = default_cycle_index_for_state(state)
+        c_idxs: set[int] = {def_c, cur_c}
+        for c in state.clinics:
+            if not c.cancelled:
+                c_idxs.add(cycle_index_for_date(c.date))
+        for adj in (max(1, cur_c - 1), cur_c + 1, cur_c + 2):
+            c_idxs.add(adj)
+        ordered = sorted(c for c in c_idxs if c >= 1)
+
+        self.cycle_cb.blockSignals(True)
+        self.cycle_cb.clear()
+        sel_pos = 0
+        for i, ci in enumerate(ordered):
+            cs, ce = cycle_date_range(ci)
+            self.cycle_cb.addItem(f"第 {ci} 週期 ({cs.month}/{cs.day}–{ce.month}/{ce.day})", ci)
+            if ci == cur_c:
+                sel_pos = i
+        self.cycle_cb.setCurrentIndex(sel_pos)
+        self.cycle_cb.blockSignals(False)
+        self.btn_prev_cycle.setEnabled(cur_c > 1)
+
+    def _on_cycle_combo_changed(self, idx: int) -> None:
+        if idx < 0:
+            return
+        ci = self.cycle_cb.itemData(idx)
+        if ci is not None:
+            self.set_active_cycle(int(ci), emit_signal=True)
+
+    def _rebuild_grid(self, cycle_idx: int) -> None:
+        c_idx = max(1, int(cycle_idx))
+        self._loaded_cycle = c_idx
+        cyc_weeks = weeks_in_cycle(c_idx)
 
         clear_layout(self.grid_lay)
         self._cells.clear()
@@ -299,68 +406,59 @@ class DoctorMaintenanceTab(QtWidgets.QWidget):
             self.grid_lay.setColumnStretch(col, 1)
         self._style_weekday_headers()
 
-        for r_idx, week in enumerate(weeks, start=1):
+        for r_idx, wk in enumerate(cyc_weeks, start=1):
             self.grid_lay.setRowStretch(r_idx, 1)
-            for c_idx, day in enumerate(week):
-                if day == 0:
-                    blank = QtWidgets.QFrame()
-                    blank.setStyleSheet("background:#F1F5F9; border:none;")
-                    self.grid_lay.addWidget(blank, r_idx, c_idx)
-                else:
-                    date_str = f"{year:04d}-{month:02d}-{day:02d}"
-                    cell = _MaintDayCell()
-                    cell.setMinimumHeight(74)
-                    cell.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-                    clay = QtWidgets.QVBoxLayout(cell)
-                    clay.setContentsMargins(5, 4, 5, 4)
-                    clay.setSpacing(2)
+            for c_pos, date_str in enumerate(week_workdates_mon_sat(wk)):
+                d_obj = dt.date.fromisoformat(date_str)
+                cell = _MaintDayCell()
+                cell.setMinimumHeight(74)
+                cell.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+                clay = QtWidgets.QVBoxLayout(cell)
+                clay.setContentsMargins(5, 4, 5, 4)
+                clay.setSpacing(2)
 
-                    d_lbl = QtWidgets.QLabel(f"{month}/{day}")
-                    d_lbl.setStyleSheet("font-size:8.5pt; font-weight:700; border:none; background:transparent;")
-                    main_lbl = QtWidgets.QLabel("")
-                    main_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-                    other_lbl = QtWidgets.QLabel("")
-                    other_lbl.setWordWrap(True)
-                    other_lbl.setStyleSheet(f"font-size:7.5pt; color:{COLORS['text_subtle']}; border:none; background:transparent;")
+                d_lbl = QtWidgets.QLabel(f"{d_obj.month}/{d_obj.day}")
+                d_lbl.setStyleSheet("font-size:8.5pt; font-weight:700; border:none; background:transparent;")
+                main_lbl = QtWidgets.QLabel("")
+                main_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                other_lbl = QtWidgets.QLabel("")
+                other_lbl.setWordWrap(True)
+                other_lbl.setStyleSheet(f"font-size:7.5pt; color:{COLORS['text_subtle']}; border:none; background:transparent;")
 
-                    clay.addWidget(d_lbl)
-                    clay.addWidget(main_lbl)
-                    clay.addWidget(other_lbl)
-                    clay.addStretch()
+                clay.addWidget(d_lbl)
+                clay.addWidget(main_lbl)
+                clay.addWidget(other_lbl)
+                clay.addStretch()
 
-                    cell.clicked.connect(lambda d=date_str: self._stamp_date(d))
-                    cell.double_clicked.connect(lambda d=date_str: self._open_day_dialog(d))
-                    self.grid_lay.addWidget(cell, r_idx, c_idx)
-                    self._cells[date_str] = cell
-                    self._cell_labels[date_str] = (d_lbl, main_lbl, other_lbl)
+                cell.clicked.connect(lambda d=date_str: self._stamp_date(d))
+                cell.double_clicked.connect(lambda d=date_str: self._open_day_dialog(d))
+                self.grid_lay.addWidget(cell, r_idx, c_pos)
+                self._cells[date_str] = cell
+                self._cell_labels[date_str] = (d_lbl, main_lbl, other_lbl)
 
     def refresh(self) -> None:
         state = self.get_state()
-        if self._loaded_ym != (state.year, state.month):
-            self._rebuild_grid(state.year, state.month)
+        ym_changed = self._loaded_ym != (state.year, state.month)
+        if ym_changed:
+            self._loaded_ym = (state.year, state.month)
+            win = self.window()
+            cal_c = None
+            if hasattr(win, "calendar_tab") and hasattr(win.calendar_tab, "get_active_cycle"):
+                try:
+                    cal_c = int(win.calendar_tab.get_active_cycle())
+                except Exception:
+                    cal_c = None
+            self._active_cycle = cal_c if cal_c is not None else default_cycle_index_for_state(state)
 
-        saved = self.get_saved_months()
-        self.month_cb.blockSignals(True)
-        self.month_cb.clear()
-        cur_idx = 0
-        for idx, (y, m) in enumerate(saved):
-            self.month_cb.addItem(f"{y} 年 {m} 月", (y, m))
-            if (y, m) == (state.year, state.month):
-                cur_idx = idx
-        self.month_cb.setCurrentIndex(cur_idx)
-        self.month_cb.blockSignals(False)
+        if self._loaded_cycle != self._active_cycle or not self._cells:
+            self._rebuild_grid(self._active_cycle)
+
+        self._sync_cycle_selector()
 
         self._refresh_doctor_buttons()
         self._refresh_counts()
         self._render_all_cells()
         self._sync_lock_ui()
-
-    def _on_month_selected(self, idx: int) -> None:
-        if idx < 0:
-            return
-        ym = self.month_cb.itemData(idx)
-        if ym:
-            self.on_switch_month(ym[0], ym[1])
 
     def _select_doctor(self, code: str) -> None:
         self._selected_doctor = code
@@ -380,17 +478,23 @@ class DoctorMaintenanceTab(QtWidgets.QWidget):
     def _style_weekday_headers(self) -> None:
         selected_wd = self.weekday_group.checkedId()
         if hasattr(self, "batch_btn") and 0 <= selected_wd < len(WEEKDAY_HEADERS):
-            self.batch_btn.setText(f"✅ 套用所有【{WEEKDAY_HEADERS[selected_wd]}】至整月")
+            self.batch_btn.setText(f"✅ 套用所有【{WEEKDAY_HEADERS[selected_wd]}】至本週期（4 週）")
         for col, lbl in enumerate(self._weekday_headers):
             wd_txt = WEEKDAY_HEADERS[col]
+            is_sat = col == 5
+            if is_sat:
+                lbl.setToolTip("週六僅開放早診／午診（週六晚診與週日整天固定休診已鎖定）")
+            else:
+                lbl.setToolTip("")
             if col == selected_wd:
-                lbl.setText(f"🟨 {wd_txt} (套用目標)")
+                lbl.setText(
+                    "🟨 週六 (套用目標·晚休🔒)" if is_sat else f"🟨 {wd_txt} (套用目標)"
+                )
                 lbl.setStyleSheet(
                     "background:#FEF08A; color:#92400E; font-weight:700; border:2px solid #F59E0B;"
                 )
             else:
-                is_sat = col == 5
-                lbl.setText(wd_txt)
+                lbl.setText("週六 (晚休🔒)" if is_sat else wd_txt)
                 lbl.setStyleSheet(
                     f"background:{'#FEE2E2' if is_sat else '#E2E8F0'}; "
                     f"color:{'#B91C1C' if is_sat else COLORS['text']}; font-weight:700; border:none;"
@@ -410,8 +514,9 @@ class DoctorMaintenanceTab(QtWidgets.QWidget):
             name = rule.name
             st = get_doctor_style(code, rule.color)
             is_sel = code == self._selected_doctor
+            disp = format_doctor_display(code, name)
             btn = QtWidgets.QPushButton(
-                f"{'▶ ' if is_sel else ''}{code} {name}" + ("" if rule.active else " (停)")
+                f"{'▶ ' if is_sel else ''}{disp}" + ("" if rule.active else " (停)")
             )
             btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _c=False, dc=code: self._select_doctor(dc))
@@ -421,17 +526,17 @@ class DoctorMaintenanceTab(QtWidgets.QWidget):
                 bw = 2 if is_sel else 1
                 btn.setStyleSheet(
                     f"QPushButton {{ background:#F1F5F9; color:#64748B; "
-                    f"border:{bw}px solid {border_col}; font-weight:700; padding:6px; }}"
+                    f"border:{bw}px solid {border_col}; font-weight:700; padding:5px 4px; }}"
                 )
             elif is_sel:
                 btn.setStyleSheet(
                     f"QPushButton {{ background:{st['solid_bg']}; color:{st['solid_fg']}; "
-                    f"border:2px solid #0F172A; font-weight:700; padding:6px; }}"
+                    f"border:2px solid #0F172A; font-weight:700; padding:5px 4px; }}"
                 )
             else:
                 btn.setStyleSheet(
                     f"QPushButton {{ background:{st['bg']}; color:{st['fg']}; "
-                    f"border:1px solid {st['accent']}; font-weight:700; padding:6px; }}"
+                    f"border:1px solid {st['border']}; font-weight:700; padding:5px 4px; }}"
                 )
             self.doc_grid.addWidget(btn, i // 2, i % 2)
             self._doc_btns[code] = btn
@@ -442,15 +547,22 @@ class DoctorMaintenanceTab(QtWidgets.QWidget):
         self.doc_active_switch.setChecked(is_active)
         self.doc_active_switch.blockSignals(False)
 
-        doc_name = doc_rule.name if doc_rule else self._selected_doctor
+        doc_disp = format_doctor_display(self._selected_doctor, doc_rule.name if doc_rule else "")
+        req_suffix = (
+            f"｜{format_clinic_staff_requirement(doc_rule.min_staff, doc_rule.desired_staff, doc_rule.designated_min_count, doc_rule.code)}"
+            if doc_rule is not None
+            else ""
+        )
+        cs, ce = cycle_date_range(max(1, int(self._active_cycle or 1)))
+        cyc_tag = f"第 {self._active_cycle} 週期 ({cs.month}/{cs.day}–{ce.month}/{ce.day}｜四週變形 24 排診日)"
         if is_active:
             self.cal_banner.setText(
-                f"📅 {state.year} 年 {state.month} 月 — 目前編輯：【{self._selected_doctor} {doc_name}】（點擊日期套用所選班別或請假休診）"
+                f"📅 {cyc_tag} — 目前編輯：【{doc_disp}{req_suffix}】（點擊日期套用所選班別或請假休診）"
             )
             self.cal_banner.setStyleSheet("")
         else:
             self.cal_banner.setText(
-                f"⏸️ {state.year} 年 {state.month} 月 — 【{self._selected_doctor} {doc_name}】目前未參加排診（開啟左側開關即可掛入醫師檔）"
+                f"⏸️ {cyc_tag} — 【{doc_disp}{req_suffix}】目前未參加排診（開啟左側開關即可掛入醫師檔）"
             )
             self.cal_banner.setStyleSheet(f"color:{COLORS['danger']};")
 
@@ -472,7 +584,7 @@ class DoctorMaintenanceTab(QtWidgets.QWidget):
                     "🔒 門診維護已預設鎖定（防止誤觸開診／清診）— 如需編輯，請關閉右上角「門診鎖定 🔒」開關"
                 )
                 self.maint_lock_banner.setVisible(locked)
-        for btn in (self.add_doc_btn, self.edit_doc_btn, self.batch_btn, self.clr_btn):
+        for btn in (self.add_doc_btn, self.edit_doc_btn, self.batch_btn, self.clr_btn, self.btn_apply_default_tpl):
             btn.setEnabled(not locked)
         if hasattr(self, "doc_active_switch"):
             self.doc_active_switch.setEnabled(not locked)
@@ -546,19 +658,26 @@ class DoctorMaintenanceTab(QtWidgets.QWidget):
         state = self.get_state()
         active_codes = state.active_doctor_codes()
         counts = {code: 0 for code in active_codes}
+        cycle_dates = set(self._cells.keys())
         total = 0
         for c in state.active_clinics():
+            if c.date not in cycle_dates:
+                continue
             total += 1
             counts[c.doctor_code] = counts.get(c.doctor_code, 0) + 1
 
         clear_layout(self.counts_lay)
-        self.counts_lay.addWidget(QtWidgets.QLabel(f"<b>共 {total} 診：</b>"))
+        self.counts_lay.addWidget(QtWidgets.QLabel(f"<b>本週期（4 週）共 {total} 診：</b>"))
         for code in active_codes:
             rule = state.doctor_rules.get(code)
             st = get_doctor_style(code, rule.color if rule else None)
-            p = QtWidgets.QLabel(f" {code} {counts.get(code, 0)} ")
-            p.setStyleSheet(f"background:{st['solid_bg']}; color:{st['solid_fg']}; font-weight:700; padding:2px 6px; border-radius:3px;")
+            p = QtWidgets.QLabel(f" {format_doctor_display(code)} {counts.get(code, 0)} ")
+            p.setStyleSheet(
+                f"background:{st['bg']}; color:{st['fg']}; border:1px solid {st['border']}; "
+                "font-weight:700; padding:2px 6px; border-radius:3px;"
+            )
             self.counts_lay.addWidget(p)
+        self.counts_lay.addStretch()
 
     def _render_single_cell(self, date_str: str, state: AppState) -> None:
         cell = self._cells.get(date_str)
@@ -571,39 +690,50 @@ class DoctorMaintenanceTab(QtWidgets.QWidget):
         doc_active = doc_rule.active if doc_rule else True
 
         sel_periods: set[str] = set()
+        sel_special_times: list[str] = []
         others: dict[str, set[str]] = {}
+        doc_rank = {code: idx for idx, code in enumerate(DOCTOR_ORDER)}
         for c in state.clinics:
             if c.cancelled or c.date != date_str:
                 continue
             if c.doctor_code == doc:
                 sel_periods.add(c.period)
+                def_s = DEFAULT_PERIOD_TIMES.get(c.period, ("", ""))[0]
+                if c.start_time and c.start_time != def_s:
+                    sel_special_times.append(c.start_time)
             elif c.doctor_code not in state.doctor_rules or state.doctor_rules[c.doctor_code].active:
                 others.setdefault(c.doctor_code, set()).add(c.period)
 
         selected_wd = self.weekday_group.checkedId()
-        is_target_wd = dt.date.fromisoformat(date_str).weekday() == selected_wd
+        d_obj = dt.date.fromisoformat(date_str)
+        is_target_wd = d_obj.weekday() == selected_wd
+        is_sat = d_obj.weekday() == 5
+        sat_note = "｜🔒 週六晚診固定休診（僅開放早／午診）" if is_sat else ""
         hol_name = state.holiday_dates.get(date_str, "")
+        short_h = (short_holiday_label(hol_name) or hol_name) if hol_name else ""
         m_num, d_num = int(date_str[5:7]), int(date_str[8:10])
         if hol_name:
-            d_lbl.setText(f"{m_num}/{d_num} 🎌{hol_name[:3]}")
+            d_lbl.setText(f"{m_num}/{d_num} 🎌{short_h}")
             d_lbl.setStyleSheet("font-size:8.5pt; font-weight:700; color:#DC2626; border:none; background:transparent;")
-            cell.setToolTip(f"🎌 國定假日：{hol_name}（該週助理上限 {state.holiday_weekly_clinic_cap} 診）")
+            cell.setToolTip(f"🎌 國定假日：{hol_name}（當週全員折抵 2 診，同週多假日僅折抵 1 次）{sat_note}")
         else:
             d_lbl.setText(f"{m_num}/{d_num}" + (" 🟨" if is_target_wd else ""))
             d_lbl.setStyleSheet(
                 f"font-size:8.5pt; font-weight:700; color:{'#92400E' if is_target_wd else COLORS['text']}; border:none; background:transparent;"
             )
-            cell.setToolTip("🟨 目前整月套用目標星期" if is_target_wd else "")
+            base_tip = "🟨 目前本週期（4 週）套用目標星期" if is_target_wd else ""
+            cell.setToolTip((base_tip + sat_note).lstrip("｜"))
 
         if sel_periods:
             bg_col = "#FFF1F2" if hol_name else (st["bg"] if doc_active else "#F1F5F9")
             bdr_css = "3px solid #F59E0B" if is_target_wd else ("1px solid #FCA5A5" if hol_name else "none")
             cell.setStyleSheet(f"QFrame {{ background:{bg_col}; border:{bdr_css}; }}")
             p_txt = self._periods_label(sel_periods)
-            main_lbl.setText(f"{doc} {p_txt}" + ("" if doc_active else " (停)"))
+            sp_txt = f" {sel_special_times[0]}" if sel_special_times else ""
+            main_lbl.setText(f"{format_doctor_display(doc)} {p_txt}{sp_txt}" + ("" if doc_active else " (停)"))
             if doc_active:
                 main_lbl.setStyleSheet(
-                    f"background:{st['solid_bg']}; color:{st['solid_fg']}; font-size:8.5pt; "
+                    f"background:{st['solid_bg']}; color:{st['solid_fg']}; font-size:8pt; "
                     "font-weight:700; padding:2px 4px; border-radius:3px; border:none;"
                 )
             else:
@@ -612,17 +742,32 @@ class DoctorMaintenanceTab(QtWidgets.QWidget):
                     "font-weight:700; padding:2px 4px; border-radius:3px; border:none;"
                 )
         else:
-            empty_bg = "#FEE2E2" if hol_name else ("#FEFCE8" if is_target_wd else "#FFFFFF")
+            d_status = date_data_status(state, date_str)
+            is_all_empty = not others
+            is_pending = (date_str in state.pending_dates) and is_all_empty
+            empty_bg = "#FEE2E2" if hol_name else ("#FEFCE8" if is_target_wd else ("#FFFBEB" if is_pending else "#FFFFFF"))
             empty_bdr = "3px solid #F59E0B" if is_target_wd else ("1px solid #FCA5A5" if hol_name else "none")
             cell.setStyleSheet(f"QFrame {{ background:{empty_bg}; border:{empty_bdr}; }}")
-            main_lbl.setText("休診" if not hol_name else f"🎌休診({hol_name[:3]})")
+            if hol_name:
+                empty_txt = f"🎌無診({short_h})"
+            elif is_pending:
+                empty_txt = "待確認"
+            elif is_all_empty:
+                empty_txt = "無診"
+            else:
+                empty_txt = "/"
+            main_lbl.setText(empty_txt)
             main_lbl.setStyleSheet(
-                f"background:{'#FECACA' if hol_name else '#F1F5F9'}; color:{'#991B1B' if hol_name else '#94A3B8'}; "
+                f"background:{'#FECACA' if hol_name else ('#FEF3C7' if is_pending else '#F1F5F9')}; "
+                f"color:{'#991B1B' if hol_name else ('#92400E' if is_pending else ('#64748B' if is_all_empty else '#94A3B8'))}; "
                 "font-size:8pt; padding:2px 4px; border-radius:3px; border:none;"
             )
 
         if others:
-            other_parts = [f"{oc}:{self._periods_label(ps)}" for oc, ps in sorted(others.items())]
+            other_parts = [
+                f"{format_doctor_display(oc)}:{self._periods_label(ps)}"
+                for oc, ps in sorted(others.items(), key=lambda kv: (doc_rank.get(kv[0], 99), kv[0]))
+            ]
             other_lbl.setText(" ".join(other_parts))
             other_lbl.setVisible(True)
         else:
@@ -678,7 +823,7 @@ class DoctorMaintenanceTab(QtWidgets.QWidget):
             return
         ps = self._stamp_periods()
         target_dates = [
-            d_str for d_str in month_days(state.year, state.month)
+            d_str for d_str in sorted(self._cells.keys())
             if dt.date.fromisoformat(d_str).weekday() == selected_wd
         ]
         try:
@@ -697,17 +842,79 @@ class DoctorMaintenanceTab(QtWidgets.QWidget):
         if not self._guard_not_finalized(state):
             return
         doc = self._selected_doctor
+        cs, ce = cycle_date_range(max(1, int(self._active_cycle or 1)))
         ans = QtWidgets.QMessageBox.question(
             self,
             "確認清空",
-            f"確定要清空 {doc} 醫師在 {state.year} 年 {state.month} 月的所有門診嗎？",
+            f"確定要清空 {format_doctor_display(doc)} 在第 {self._active_cycle} 週期 ({cs.month}/{cs.day}–{ce.month}/{ce.day}) 的所有門診嗎？",
         )
         if ans != QtWidgets.QMessageBox.StandardButton.Yes:
             return
-        state.clinics = [c for c in state.clinics if c.doctor_code != doc]
+        cycle_dates = set(self._cells.keys())
+        had_active = {
+            c.date for c in state.clinics
+            if (not c.cancelled) and c.date in cycle_dates
+        }
+        state.clinics = [
+            c for c in state.clinics
+            if not (c.doctor_code == doc and c.date in cycle_dates)
+        ]
+        still_active = {
+            c.date for c in state.clinics
+            if (not c.cancelled) and c.date in cycle_dates
+        }
+        for d_str in sorted(had_active - still_active):
+            confirm_date_closed(state, d_str, True)
         self._render_all_cells()
         self._refresh_counts()
         self.on_clinics_changed()
+
+    def _save_as_default_template(self) -> None:
+        if self.on_save_default_template is None:
+            return
+        c_idx = max(1, int(self._active_cycle or 1))
+        cs, ce = cycle_date_range(c_idx)
+        _path, count = self.on_save_default_template(c_idx)
+        if getattr(self.window(), "show_error_popup", True):
+            QtWidgets.QMessageBox.information(
+                self,
+                "已更新預設醫師班表",
+                f"已將第 {c_idx} 週期（{cs.month}/{cs.day}–{ce.month}/{ce.day}，共 {count} 診）設為預設醫師班表。\n"
+                "往後建立新月份或切換至尚未排診的新週期時將自動帶入。",
+            )
+
+    def _apply_default_template(self) -> None:
+        state = self.get_state()
+        if not self._guard_not_finalized(state):
+            return
+        if self.on_apply_default_template is None:
+            return
+        c_idx = max(1, int(self._active_cycle or 1))
+        cs, ce = cycle_date_range(c_idx)
+        cycle_dates = set(self._cells.keys())
+        has_existing = any((not c.cancelled) and c.date in cycle_dates for c in state.clinics)
+        show_pop = getattr(self.window(), "show_error_popup", True)
+        if has_existing and show_pop:
+            ans = QtWidgets.QMessageBox.question(
+                self,
+                "確認帶入預設醫師班表",
+                f"第 {c_idx} 週期（{cs.month}/{cs.day}–{ce.month}/{ce.day}）已有門診資料，確定要以「預設醫師班表範本」覆寫此週期嗎？",
+            )
+            if ans != QtWidgets.QMessageBox.StandardButton.Yes:
+                return
+        added = self.on_apply_default_template(c_idx)
+        if added <= 0:
+            if show_pop:
+                QtWidgets.QMessageBox.information(
+                    self,
+                    "尚無預設範本",
+                    "目前尚未儲存預設醫師班表範本，請先於已完成編輯的週期點擊「📌 將本週期設為預設醫師班表」。",
+                )
+            return
+        self._refresh_doctor_buttons()
+        self._refresh_counts()
+        self._render_all_cells()
+        self._sync_lock_ui()
 
     def _open_day_dialog(self, date_str: str) -> None:
         state = self.get_state()

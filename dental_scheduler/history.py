@@ -16,7 +16,11 @@ from dental_scheduler.models import (
     check_result_freshness,
     list_saved_months,
     load_state,
+    result_covers_full_month_formal,
     state_path_for_month,
+    default_target_week_keys,
+    cycle_index_for_date,
+    weeks_in_cycle,
 )
 
 
@@ -36,6 +40,7 @@ class MonthlyHistorySummary:
     freshness: str = "none"  # "fresh" | "stale" | "unverified" | "none"
     freshness_reason: str = ""
     counted_in_annual_stats: bool = False
+    display_result: Optional[dict[str, Any]] = None
 
 
 @dataclass
@@ -85,6 +90,7 @@ def load_year_history(
     asst_totals: dict[str, dict[str, Any]] = {}
     asst_leave_dates: dict[str, set[str]] = {}
     asst_leave_details: dict[str, list[dict[str, str]]] = {}
+    seen_structured_leaves: set[tuple[str, str, str]] = set()
 
     def _ensure_asst(name: str) -> None:
         if name not in asst_totals:
@@ -104,6 +110,8 @@ def load_year_history(
             asst_leave_details[name] = []
 
     loaded_by_ym: dict[tuple[int, int], AppState] = {}
+    counted_weeks: set[str] = set()
+
     for y, m in sorted(months_for_year):
         p = state_path_for_month(root, y, m)
         if not p.exists():
@@ -137,16 +145,43 @@ def load_year_history(
             loaded_by_ym[k] for k in (prev_ym, next_ym) if k in loaded_by_ym
         ]
 
+        def history_freshness(result: Optional[dict[str, Any]]) -> tuple[str, str]:
+            freshness, reason = check_result_freshness(st, result, adjacent_states=adj_states)
+            if st.finalized and result and freshness != "fresh":
+                prev_only = [loaded_by_ym[prev_ym]] if prev_ym in loaded_by_ym else []
+                if check_result_freshness(st, result, adjacent_states=prev_only)[0] == "fresh":
+                    return "fresh", "已定案正式班表（不受後續月份異動影響）"
+            return freshness, reason
+
         res = st.last_result or {}
+        freshness, fresh_reason = history_freshness(st.last_result)
+        official_results: list[dict[str, Any]] = []
+        candidates = dict(st.cycle_results)
+        weeks = res.get("target_week_keys") or default_target_week_keys(st)
+        if weeks and (weeks == weeks_in_cycle(cycle_index_for_date(weeks[0])) or not candidates):
+            candidates[weeks[0]] = res
+        for first_week, candidate in sorted(candidates.items()):
+            candidate_weeks = candidate.get("target_week_keys") or default_target_week_keys(st)
+            if set(candidate_weeks) & counted_weeks:
+                continue
+            canonical = weeks_in_cycle(cycle_index_for_date(first_week))
+            required_weeks = canonical if candidate_weeks == canonical else default_target_week_keys(st)
+            covers_ok, reason = result_covers_full_month_formal(st, candidate, required_weeks)
+            if covers_ok and history_freshness(candidate)[0] == "fresh":
+                official_results.append(candidate)
+                counted_weeks.update(candidate_weeks)
+            elif candidate == res and freshness == "fresh" and not covers_ok:
+                fresh_reason = reason
+        if official_results and (not res or freshness != "fresh"):
+            res = official_results[-1]
+            freshness, fresh_reason = history_freshness(res)
         has_result = bool(res)
-        freshness, fresh_reason = check_result_freshness(
-            st, st.last_result, adjacent_states=adj_states
-        )
-        counted_stats = has_result and (freshness == "fresh")
-        total_c = int(res.get("total_clinics", len(st.active_clinics()))) if has_result else len(st.active_clinics())
-        comp_c = int(res.get("complete_clinics", 0)) if has_result else 0
-        gap_cnt = len(res.get("gaps", [])) if has_result else 0
-        status_lbl = str(res.get("status_label", "尚未排班")) if has_result else "尚未排班"
+        counted_stats = bool(official_results)
+        display_results = official_results or ([res] if has_result else [])
+        total_c = sum(int(r.get("total_clinics", 0)) for r in display_results) if display_results else len(st.active_clinics())
+        comp_c = sum(int(r.get("complete_clinics", 0)) for r in display_results)
+        gap_cnt = sum(len(r.get("gaps", [])) for r in display_results)
+        status_lbl = str(res.get("status_label", "尚未排班"))
 
         month_summaries.append(
             MonthlyHistorySummary(
@@ -164,32 +199,41 @@ def load_year_history(
                 freshness=freshness,
                 freshness_reason=fresh_reason,
                 counted_in_annual_stats=counted_stats,
+                display_result=res if has_result else None,
             )
         )
 
         # Only count verified fresh results into official annual clinics/hours totals (never stale/unverified)
-        if counted_stats:
-            stats_dict = res.get("assistant_stats", {})
+        for official_result in official_results:
+            stats_dict = official_result.get("assistant_stats", {})
             for name, st_item in stats_dict.items():
                 _ensure_asst(name)
                 c_cnt = int(st_item.get("total_clinics", 0))
                 hrs = float(st_item.get("total_hours", 0.0))
                 eve = int(st_item.get("evening_count", 0))
                 hl = int(st_item.get("high_load_count", 0))
-                asst_monthly_clinics[name][m] = c_cnt
-                asst_monthly_hours[name][m] = round(hrs, 2)
+                asst_monthly_clinics[name][m] = asst_monthly_clinics[name].get(m, 0) + c_cnt
+                asst_monthly_hours[name][m] = round(asst_monthly_hours[name].get(m, 0.0) + hrs, 2)
                 asst_totals[name]["total_clinics"] += c_cnt
                 asst_totals[name]["total_hours"] = round(asst_totals[name]["total_hours"] + hrs, 2)
                 asst_totals[name]["evening_count"] += eve
                 asst_totals[name]["high_load_count"] += hl
 
         month_leave_dates_by_asst: dict[str, set[str]] = {}
+        unavail_full_kinds: dict[tuple[str, str], set[str]] = {}
         for u in st.unavailabilities:
             _ensure_asst(u.assistant_name)
             asst_totals[u.assistant_name]["leave_records_count"] += 1
             if u.scope == "ALL_DAY":
                 asst_totals[u.assistant_name]["full_day_leaves"] += 1
                 scope_zh = "全天"
+                note_txt = u.note or ""
+                if "特休" in note_txt:
+                    unavail_full_kinds.setdefault((u.assistant_name, u.date), set()).add("特休")
+                elif "排休" in note_txt:
+                    unavail_full_kinds.setdefault((u.assistant_name, u.date), set()).add("排休")
+                else:
+                    unavail_full_kinds.setdefault((u.assistant_name, u.date), set()).add("ALL_DAY")
             else:
                 asst_totals[u.assistant_name]["partial_leaves"] += 1
                 scope_zh = f"{PERIOD_LABELS.get(u.scope, u.scope)} ({u.start_time}-{u.end_time})"
@@ -204,6 +248,40 @@ def load_year_history(
                     "note": u.note or "",
                 }
             )
+
+        ym_prefix = f"{y:04d}-{m:02d}-"
+        y_prefix = f"{y:04d}-"
+        for asst_name, a in st.assistants.items():
+            _ensure_asst(asst_name)
+            for kind_lbl, date_list in (
+                ("排休", a.scheduled_off_dates),
+                ("特休", a.annual_leave_dates),
+            ):
+                for d_str in date_list:
+                    if not d_str.startswith(y_prefix):
+                        continue
+                    d_y, d_m = int(d_str[:4]), int(d_str[5:7])
+                    if not d_str.startswith(ym_prefix) and (d_y, d_m) in loaded_by_ym:
+                        continue
+                    asst_leave_dates[asst_name].add(d_str)
+                    month_leave_dates_by_asst.setdefault(asst_name, set()).add(d_str)
+                    existing_kinds = unavail_full_kinds.get((asst_name, d_str), set())
+                    if kind_lbl in existing_kinds or "ALL_DAY" in existing_kinds:
+                        continue
+                    rec_key = (asst_name, d_str, kind_lbl)
+                    if rec_key in seen_structured_leaves:
+                        continue
+                    seen_structured_leaves.add(rec_key)
+                    asst_totals[asst_name]["leave_records_count"] += 1
+                    asst_totals[asst_name]["full_day_leaves"] += 1
+                    asst_leave_details[asst_name].append(
+                        {
+                            "month": f"{d_m}月",
+                            "date": d_str,
+                            "scope": f"全天（{kind_lbl}）",
+                            "note": "",
+                        }
+                    )
 
         for name, d_set in month_leave_dates_by_asst.items():
             asst_monthly_leaves[name][m] = len(d_set)

@@ -1,13 +1,13 @@
-"""Tab 5 (Qt 6): Settings Tab (Doctor Rules, Assistant Profiles, Duty & Counter Roles)."""
+"""Tab 5 (Qt 6): Settings Tab (Doctor Rules, Assistant Profiles, Counting Rules & National Holidays, Archive)."""
 
 from __future__ import annotations
 
+import datetime as dt
 from typing import Callable
 
 from PySide6 import QtCore, QtWidgets
 
 from dental_scheduler.models import (
-    ACTIVE_ROLE_TYPES,
     AppState,
     Assistant,
     DEFAULT_PERIOD_TIMES,
@@ -17,14 +17,32 @@ from dental_scheduler.models import (
     HARD_WEEKLY_MAX_HOURS,
     PERIODS,
     PERIOD_LABELS,
+    default_counting_rules,
     delete_doctor_permanently,
+    format_clinic_staff_requirement,
+    format_doctor_display,
+    format_week_label,
     set_assistant_archived,
+    sync_national_holidays,
+    week_key_for_date,
 )
-from .theme import COLORS, get_doctor_style, clear_layout, show_finalized_locked_info
+from .theme import COLORS, clear_layout, get_doctor_style, popups_enabled, show_finalized_locked_info
+
+
+def _make_pending_badge(confirmed: bool) -> tuple[str, str]:
+    if confirmed:
+        return (
+            "已確認",
+            f"background:{COLORS['success_soft']}; color:#065F46; font-size:8pt; font-weight:700; padding:1px 6px; border-radius:3px;",
+        )
+    return (
+        "待確認",
+        f"background:{COLORS['warning_soft']}; color:#92400E; font-size:8pt; font-weight:700; padding:1px 6px; border-radius:3px;",
+    )
 
 
 class SettingsTab(QtWidgets.QWidget):
-    """Tab 5: Edit Doctor Rules, Assistant Profiles, and Duty/Counter Roles."""
+    """Tab 5: Edit Doctor Rules, Assistant Profiles, Pending Counting Rules & National Holidays."""
 
     def __init__(
         self,
@@ -35,7 +53,6 @@ class SettingsTab(QtWidgets.QWidget):
         self.get_state = get_state
         self.on_state_changed = on_state_changed
         self._doc_widgets: dict[str, dict] = {}
-        self._role_widgets: dict[str, dict] = {}
         self._asst_period_checks: dict[str, tuple[QtWidgets.QCheckBox, QtWidgets.QCheckBox, QtWidgets.QCheckBox]] = {}
         self._build_ui()
 
@@ -53,7 +70,7 @@ class SettingsTab(QtWidgets.QWidget):
 
         self.sub_tabs.addTab(self.doc_tab, "👨‍⚕️ 醫師規則與搭班偏好")
         self.sub_tabs.addTab(self.asst_tab, "👩‍⚕️ 助理名單與資格工時")
-        self.sub_tabs.addTab(self.role_tab, "🛎️ 值日生設定")
+        self.sub_tabs.addTab(self.role_tab, "⚖️ 計次規則與國定假日")
         self.sub_tabs.addTab(self.archive_tab, "🗄️ 離職人員管理")
 
         self._build_doc_tab()
@@ -67,8 +84,10 @@ class SettingsTab(QtWidgets.QWidget):
     def _build_doc_tab(self) -> None:
         lay = QtWidgets.QVBoxLayout(self.doc_tab)
         bar = QtWidgets.QHBoxLayout()
-        bar.addWidget(QtWidgets.QLabel("修改醫師預設規則後可套用至本月未客製診次，並可由 Maggie 確認轉為正式規則。"))
-        bar.addStretch()
+        info_lbl = QtWidgets.QLabel("修改醫師預設規則後可套用至本月未客製診次，並可由 Maggie 確認轉為正式規則。")
+        info_lbl.setWordWrap(True)
+        info_lbl.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Minimum)
+        bar.addWidget(info_lbl, 1)
         confirm_btn = QtWidgets.QPushButton("✅ 確認正式規則（移除試排標記）")
         confirm_btn.setObjectName("SuccessBtn")
         confirm_btn.clicked.connect(self._confirm_formal)
@@ -78,7 +97,12 @@ class SettingsTab(QtWidgets.QWidget):
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
         self.doc_body = QtWidgets.QWidget()
+        self.doc_body.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Minimum
+        )
         self.doc_lay = QtWidgets.QVBoxLayout(self.doc_body)
+        self.doc_lay.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
+        self.doc_lay.setSpacing(10)
         self.doc_lay.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
         scroll.setWidget(self.doc_body)
         lay.addWidget(scroll, 1)
@@ -92,8 +116,39 @@ class SettingsTab(QtWidgets.QWidget):
             rule = state.doctor_rules[code]
             st = get_doctor_style(code, rule.color)
             status_tag = "" if rule.active else "（未參加排診）"
-            grp = QtWidgets.QGroupBox(f"{code} — {rule.name} {status_tag}".strip())
+            disp_name = format_doctor_display(code, rule.name)
+            req_summary = format_clinic_staff_requirement(
+                rule.min_staff, rule.desired_staff, rule.designated_min_count, code
+            )
+            grp = QtWidgets.QGroupBox(f"{disp_name} — {req_summary} {status_tag}".strip())
+            grp.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Minimum
+            )
             gl = QtWidgets.QVBoxLayout(grp)
+            gl.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
+            gl.setSpacing(6)
+
+            # Visual staff requirement & pairing summary badge strip
+            badge_row = QtWidgets.QHBoxLayout()
+            badge_row.setSpacing(6)
+            req_badge = QtWidgets.QLabel(f"👥 {req_summary}")
+            req_badge.setStyleSheet(
+                f"background:{st['bg']}; color:{st['fg']}; border:1px solid {st['border']}; "
+                "font-weight:700; padding:2px 8px; border-radius:4px;"
+            )
+            badge_row.addWidget(req_badge)
+            if rule.designated_candidates and rule.designated_min_count > 0:
+                des_lbl = QtWidgets.QLabel(
+                    f"指定名單（至少 {rule.designated_min_count} 位）：{'、'.join(rule.designated_candidates)}"
+                )
+                des_lbl.setStyleSheet(f"color:{COLORS['text']}; font-weight:600;")
+                badge_row.addWidget(des_lbl)
+            elif rule.preferred_assistants:
+                pref_lbl = QtWidgets.QLabel(f"搭班偏好（可替補）：{'、'.join(rule.preferred_assistants)}")
+                pref_lbl.setObjectName("MutedText")
+                badge_row.addWidget(pref_lbl)
+            badge_row.addStretch(1)
+            gl.addLayout(badge_row)
 
             r1 = QtWidgets.QHBoxLayout()
             active_cb = QtWidgets.QCheckBox("參加排診")
@@ -180,7 +235,10 @@ class SettingsTab(QtWidgets.QWidget):
 
         apply_doctor_rule_to_clinics(state, code, overwrite_custom=False)
         self.on_state_changed(False)
-        QtWidgets.QMessageBox.information(self, "已套用", f"{code} 規則已更新並套用至本月未客製診次。")
+        if popups_enabled(self):
+            QtWidgets.QMessageBox.information(
+                self, "已套用", f"{format_doctor_display(code, rule.name)} 規則已更新並套用至本月未客製診次。"
+            )
 
     def _confirm_formal(self) -> None:
         state = self.get_state()
@@ -188,13 +246,15 @@ class SettingsTab(QtWidgets.QWidget):
             show_finalized_locked_info(self, "已定案鎖死", "本月班表已定案鎖死，無法變更正式狀態。")
             return
         state.is_demo_data = False
+        state.is_trial_demo_data = False
         for a in state.assistants.values():
             a.is_demo_profile = False
         self.on_state_changed(False)
-        QtWidgets.QMessageBox.information(self, "已確認", "已切換為正式排班規則，頂部「試排資料」提示已移除。")
+        if popups_enabled(self):
+            QtWidgets.QMessageBox.information(self, "已確認", "已切換為正式排班規則，頂部「試排資料」提示已移除。")
 
     # ------------------------------------------------------------------
-    # Sub-tab 2: Assistants
+    # Sub-tab 2: Assistants (ZERO Counter options)
     # ------------------------------------------------------------------
     def _build_asst_tab(self) -> None:
         lay = QtWidgets.QVBoxLayout(self.asst_tab)
@@ -217,14 +277,22 @@ class SettingsTab(QtWidgets.QWidget):
         bar.addWidget(self.save_asst_btn)
         lay.addLayout(bar)
 
-        self.asst_table = QtWidgets.QTableWidget(0, 8)
-        self.asst_table.setHorizontalHeaderLabels(
-            ["姓名", "狀態", "可跟醫師", "獨立跟診", "可值日", "可跟診時段（早／午／晚）", "每週診數上限", "每日/每週工時上限"]
-        )
+        self.asst_table = QtWidgets.QTableWidget(0, 9)
+        self.asst_table.setHorizontalHeaderLabels([
+            "姓名",
+            "狀態",
+            "見習（不計人力）",
+            "可跟醫師",
+            "獨立跟診",
+            "可跟診時段（早／午／晚）",
+            "每週診數上限",
+            "每日/每週工時上限",
+            "待確認備註",
+        ])
         hdr = self.asst_table.horizontalHeader()
         hdr.setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(5, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(8, QtWidgets.QHeaderView.ResizeMode.Stretch)
         self.asst_table.verticalHeader().setVisible(False)
         self.asst_table.verticalHeader().setDefaultSectionSize(32)
         self.asst_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
@@ -235,20 +303,37 @@ class SettingsTab(QtWidgets.QWidget):
         state = self.get_state()
         assts = state.visible_assistants()
         self._asst_period_checks.clear()
+        for old_r in range(self.asst_table.rowCount()):
+            old_w = self.asst_table.cellWidget(old_r, 5)
+            if old_w is not None:
+                self.asst_table.removeCellWidget(old_r, 5)
+                old_w.hide()
+                old_w.deleteLater()
+        self.asst_table.clearContents()
+        self.asst_table.setRowCount(0)
         self.asst_table.setRowCount(len(assts))
         for r, a in enumerate(assts):
+            is_trainee = bool(getattr(a, "is_trainee", False))
+            pending_note = str(getattr(a, "pending_note", "") or "")
             vals = {
                 0: a.name,
                 1: "啟用" if a.active else "停用",
-                2: ",".join(a.qualified_doctors),
-                3: "是" if a.is_independent else "否(需搭配)",
-                4: "是" if a.can_duty else "否",
-                6: f"{a.weekly_target_clinics} 診",
+                2: "是（見習／不計人力）" if is_trainee else "否",
+                3: ",".join(format_doctor_display(c) for c in a.qualified_doctors),
+                4: "是" if a.is_independent else "否(需搭配)",
+                6: "見習不計" if is_trainee else f"{a.weekly_target_clinics} 診",
                 7: f"{a.daily_max_hours:.1f}h / {a.weekly_max_hours:.1f}h",
+                8: pending_note or "—",
             }
             for c, v in vals.items():
                 it = QtWidgets.QTableWidgetItem(v)
-                it.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                if c != 8:
+                    it.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                if pending_note and c == 8:
+                    it.setToolTip(pending_note)
+                    it.setForeground(QtCore.Qt.GlobalColor.darkYellow)
+                if is_trainee and c in (1, 2):
+                    it.setForeground(QtCore.Qt.GlobalColor.darkMagenta)
                 self.asst_table.setItem(r, c, it)
 
             p_cell = QtWidgets.QWidget()
@@ -267,6 +352,7 @@ class SettingsTab(QtWidgets.QWidget):
             self.asst_table.setCellWidget(r, 5, p_cell)
             self._asst_period_checks[a.name] = (cb_am, cb_pm, cb_eve)
         self.asst_table.resizeColumnsToContents()
+        self.asst_table.setColumnWidth(8, max(180, self.asst_table.columnWidth(8)))
 
     def save_assistant_periods(self, show_popup: bool = False) -> None:
         """Persist inline 早/午/晚跟診 checkboxes for all visible assistants."""
@@ -284,14 +370,15 @@ class SettingsTab(QtWidgets.QWidget):
             asst.can_evening = cb_eve.isChecked()
             asst.is_demo_profile = False
         self.on_state_changed(False)
-        if show_popup:
+        if show_popup and popups_enabled(self):
             QtWidgets.QMessageBox.information(self, "已存檔", "已儲存所有助理的「早／午／晚」跟診時段設定。")
 
     def _selected_asst_name(self) -> str | None:
         row = self.asst_table.currentRow()
         if row < 0:
             return None
-        return self.asst_table.item(row, 0).text()
+        it = self.asst_table.item(row, 0)
+        return it.text() if it else None
 
     def _edit_selected_asst(self) -> None:
         name = self._selected_asst_name()
@@ -318,7 +405,7 @@ class SettingsTab(QtWidgets.QWidget):
             return
         dlg = QtWidgets.QDialog(self)
         dlg.setWindowTitle("新增助理" if asst is None else f"編輯助理 — {asst.name}")
-        dlg.resize(400, 340)
+        dlg.resize(440, 410)
         lay = QtWidgets.QVBoxLayout(dlg)
         form = QtWidgets.QFormLayout()
 
@@ -326,10 +413,10 @@ class SettingsTab(QtWidgets.QWidget):
         name_ed.setEnabled(asst is None)
         active_cb = QtWidgets.QCheckBox("啟用")
         active_cb.setChecked(asst.active if asst else True)
+        trainee_cb = QtWidgets.QCheckBox("見習（不計入跟診人力，預設不自動排班）")
+        trainee_cb.setChecked(bool(getattr(asst, "is_trainee", False)) if asst else False)
         indep_cb = QtWidgets.QCheckBox("可獨立跟診")
         indep_cb.setChecked(asst.is_independent if asst else True)
-        duty_cb = QtWidgets.QCheckBox("可當值日生")
-        duty_cb.setChecked(asst.can_duty if asst else True)
         am_cb = QtWidgets.QCheckBox("早診 (AM)")
         am_cb.setChecked(asst.can_morning if asst else True)
         pm_cb = QtWidgets.QCheckBox("午診 (PM)")
@@ -347,9 +434,11 @@ class SettingsTab(QtWidgets.QWidget):
         wmax_sp = QtWidgets.QDoubleSpinBox()
         wmax_sp.setRange(4.0, HARD_WEEKLY_MAX_HOURS)
         wmax_sp.setValue(min(HARD_WEEKLY_MAX_HOURS, asst.weekly_max_hours) if asst else HARD_WEEKLY_MAX_HOURS)
+        pending_note_ed = QtWidgets.QLineEdit(str(getattr(asst, "pending_note", "") or "") if asst else "")
+        pending_note_ed.setPlaceholderText("例：週六不上班（待確認備註）")
 
         form.addRow("姓名：", name_ed)
-        form.addRow("資格：", quals_ed)
+        form.addRow("資格（例 K,C,N,I,P）：", quals_ed)
         form.addRow("每週診數上限（至多）：", tgt_sp)
         form.addRow("每日工時上限：", dmax_sp)
         form.addRow("每週工時上限：", wmax_sp)
@@ -359,8 +448,9 @@ class SettingsTab(QtWidgets.QWidget):
         p_row.addWidget(eve_cb)
         p_row.addStretch()
         form.addRow("可跟診時段：", p_row)
+        form.addRow("待確認備註：", pending_note_ed)
         lay.addLayout(form)
-        for cb in (active_cb, indep_cb, duty_cb):
+        for cb in (active_cb, trainee_cb, indep_cb):
             lay.addWidget(cb)
 
         btns = QtWidgets.QHBoxLayout()
@@ -390,7 +480,7 @@ class SettingsTab(QtWidgets.QWidget):
                     qualified_doctors=quals or default_docs,
                     is_independent=indep_cb.isChecked(),
                     can_counter=False,
-                    can_duty=duty_cb.isChecked(),
+                    can_duty=False,
                     can_morning=am_cb.isChecked(),
                     can_afternoon=pm_cb.isChecked(),
                     can_evening=eve_cb.isChecked(),
@@ -398,12 +488,15 @@ class SettingsTab(QtWidgets.QWidget):
                     daily_max_hours=d_max_h,
                     weekly_max_hours=w_max_h,
                     is_demo_profile=False,
+                    is_trainee=trainee_cb.isChecked(),
+                    pending_note=pending_note_ed.text().strip(),
                 )
             else:
                 asst.active = active_cb.isChecked()
                 asst.qualified_doctors = quals or list(DOCTOR_ORDER)
                 asst.is_independent = indep_cb.isChecked()
-                asst.can_duty = duty_cb.isChecked()
+                asst.can_counter = False
+                asst.can_duty = False
                 asst.can_morning = am_cb.isChecked()
                 asst.can_afternoon = pm_cb.isChecked()
                 asst.can_evening = eve_cb.isChecked()
@@ -411,6 +504,8 @@ class SettingsTab(QtWidgets.QWidget):
                 asst.daily_max_hours = d_max_h
                 asst.weekly_max_hours = w_max_h
                 asst.is_demo_profile = False
+                asst.is_trainee = trainee_cb.isChecked()
+                asst.pending_note = pending_note_ed.text().strip()
             dlg.accept()
             self.on_state_changed(False)
 
@@ -421,35 +516,205 @@ class SettingsTab(QtWidgets.QWidget):
         dlg.exec()
 
     # ------------------------------------------------------------------
-    # Sub-tab 3: Roles (Duty; Counter scheduled separately)
+    # Sub-tab 3: Pending Counting Rules, National Holidays & Duty Role (ZERO Counter)
     # ------------------------------------------------------------------
     def _build_role_tab(self) -> None:
-        lay = QtWidgets.QVBoxLayout(self.role_tab)
-        bar = QtWidgets.QHBoxLayout()
-        bar.addWidget(QtWidgets.QLabel("設定各時段「值日生」需求（預設為「未設定」；門診櫃台人員另行分開排班）。"))
-        bar.addStretch()
-        save_btn = QtWidgets.QPushButton("💾 儲存值日生設定")
-        save_btn.setObjectName("PrimaryBtn")
-        save_btn.clicked.connect(self._save_roles)
-        bar.addWidget(save_btn)
-        lay.addLayout(bar)
+        outer = QtWidgets.QVBoxLayout(self.role_tab)
+        outer.setContentsMargins(4, 4, 4, 4)
 
-        self.role_grid_w = QtWidgets.QWidget()
-        self.role_grid = QtWidgets.QGridLayout(self.role_grid_w)
-        self.role_grid.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
-        lay.addWidget(self.role_grid_w)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        body = QtWidgets.QWidget()
+        body.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Minimum
+        )
+        lay = QtWidgets.QVBoxLayout(body)
+        lay.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
+        lay.setSpacing(10)
+        lay.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
 
-        hol_grp = QtWidgets.QGroupBox("🎌 國定假日週診次上限（有國定假日之週每位助理至多 10 診，其餘週至多 12 診）")
-        hg_lay = QtWidgets.QHBoxLayout(hol_grp)
+        # ---- Section A: Pending Counting Rules (Editable Trial Basis) ----
+        cr_grp = QtWidgets.QGroupBox("⚖️ 尚待診所確認之計次規則（試算口徑，可編輯）")
+        cr_lay = QtWidgets.QVBoxLayout(cr_grp)
+        cr_lay.setSpacing(8)
+
+        cr_note = QtWidgets.QLabel(
+            "以下項目為目前試算口徑，正式班表定案前請由 Maggie 或 leader 確認。變更後請點「💾 儲存計次規則」並重新排班。"
+        )
+        cr_note.setWordWrap(True)
+        cr_note.setStyleSheet(
+            f"background:{COLORS['warning_soft']}; color:#92400E; padding:6px 8px; "
+            f"border:1px solid {COLORS['warning_border']}; border-radius:4px; font-weight:600;"
+        )
+        cr_lay.addWidget(cr_note)
+
+        cr_grid = QtWidgets.QGridLayout()
+        cr_grid.setSpacing(6)
+
+        # Row 0: 16:30 handoff (Dr.I PM + Dr.K 16:30)
+        self.cb_handoff_1630 = QtWidgets.QComboBox()
+        self.cb_handoff_1630.addItem("計 2 診（分開計算）", "separate")
+        self.cb_handoff_1630.addItem("計 1 診（合併計算，預設—助理不變）", "combined")
+        self.badge_handoff_1630 = QtWidgets.QLabel("待確認")
+        self.chk_handoff_1630_confirmed = QtWidgets.QCheckBox("診所已確認")
+        self.chk_handoff_1630_confirmed.toggled.connect(self._update_counting_badges)
+        cr_grid.addWidget(QtWidgets.QLabel("<b>16:30 交接（Dr.I 午＋Dr.K 16:30）：</b>"), 0, 0)
+        cr_grid.addWidget(self.cb_handoff_1630, 0, 1)
+        cr_grid.addWidget(self.badge_handoff_1630, 0, 2)
+        cr_grid.addWidget(self.chk_handoff_1630_confirmed, 0, 3)
+
+        # Row 1: Require min 1 clinic on available day
+        self.cb_min_one_avail = QtWidgets.QComboBox()
+        self.cb_min_one_avail.addItem("否（交由求解器整週分配）", False)
+        self.cb_min_one_avail.addItem("是（無排假可排日至少排 1 診，預設）", True)
+        self.badge_min_one_avail = QtWidgets.QLabel("待確認")
+        self.chk_min_one_confirmed = QtWidgets.QCheckBox("診所已確認")
+        self.chk_min_one_confirmed.toggled.connect(self._update_counting_badges)
+        cr_grid.addWidget(QtWidgets.QLabel("<b>無排假可排日是否強制至少 1 診：</b>"), 1, 0)
+        cr_grid.addWidget(self.cb_min_one_avail, 1, 1)
+        cr_grid.addWidget(self.badge_min_one_avail, 1, 2)
+        cr_grid.addWidget(self.chk_min_one_confirmed, 1, 3)
+
+        cr_grid.setColumnStretch(1, 1)
+        cr_lay.addLayout(cr_grid)
+
+        # Surplus-11 Proviso (disabled by default; opt-in 4-week 48-clinic balance with hard cap 12)
+        proviso_box = QtWidgets.QFrame()
+        proviso_box.setStyleSheet(
+            "QFrame { background:#F8FAFC; border:1px solid #CBD5E1; border-radius:4px; }"
+        )
+        pv_lay = QtWidgets.QHBoxLayout(proviso_box)
+        pv_lay.setContentsMargins(8, 5, 8, 5)
+        pv_lay.setSpacing(6)
+        pv_badge = QtWidgets.QLabel("預設關閉")
+        pv_badge.setStyleSheet(
+            "background:#E2E8F0; color:#475569; font-size:8pt; font-weight:700; padding:1px 6px; border-radius:3px; border:none;"
+        )
+        self.chk_allow_surplus_11 = QtWidgets.QCheckBox(
+            "人力過多週允許排 11 診但書（預設關閉：嚴格維持每週 12 診，可排日人力過剩時改由系統逐日提醒助理排特休）"
+        )
+        self.chk_allow_surplus_11.setChecked(False)
+        self.chk_allow_surplus_11.setStyleSheet("color:#334155; font-weight:600; border:none; background:transparent;")
+        self.chk_allow_surplus_11.toggled.connect(self._on_surplus_11_toggled)
+        pv_lay.addWidget(pv_badge)
+        pv_lay.addWidget(self.chk_allow_surplus_11, 1)
+        cr_lay.addWidget(proviso_box)
+
+        # Pending confirmation checklist items (Holiday policy & Whole-week leave exception)
+        pol_box = QtWidgets.QFrame()
+        pol_box.setObjectName("SubCard")
+        pol_lay = QtWidgets.QVBoxLayout(pol_box)
+        pol_lay.setContentsMargins(8, 6, 8, 6)
+        pol_lay.setSpacing(4)
+        pol_lay.addWidget(QtWidgets.QLabel("<b>國定假日開診／休診與同日假別、整週請假例外備註（待確認清單）：</b>"))
+
+        r_hol_pol = QtWidgets.QHBoxLayout()
+        self.badge_hol_pol = QtWidgets.QLabel("待確認")
+        self.chk_holiday_policy_confirmed = QtWidgets.QCheckBox(
+            "國定假日當天開診／休診原則，以及國定假日與排休／特休同日之登記方式（交由 leader 確認）"
+        )
+        self.chk_holiday_policy_confirmed.toggled.connect(self._update_counting_badges)
+        r_hol_pol.addWidget(self.badge_hol_pol)
+        r_hol_pol.addWidget(self.chk_holiday_policy_confirmed, 1)
+        pol_lay.addLayout(r_hol_pol)
+
+        r_ww_pol = QtWidgets.QHBoxLayout()
+        self.badge_ww_pol = QtWidgets.QLabel("待確認")
+        self.chk_whole_week_leave_confirmed = QtWidgets.QCheckBox(
+            "整週請假（例：週一～週六 6 天全請特休應排 0 診）或特殊出勤條件之例外處理（交由 leader 確認）"
+        )
+        self.chk_whole_week_leave_confirmed.toggled.connect(self._update_counting_badges)
+        r_ww_pol.addWidget(self.badge_ww_pol)
+        r_ww_pol.addWidget(self.chk_whole_week_leave_confirmed, 1)
+        pol_lay.addLayout(r_ww_pol)
+        cr_lay.addWidget(pol_box)
+
+        cr_btn_row = QtWidgets.QHBoxLayout()
+        cr_btn_row.addStretch(1)
+        self.btn_save_counting_rules = QtWidgets.QPushButton("💾 儲存計次規則設定")
+        self.btn_save_counting_rules.setObjectName("PrimaryBtn")
+        self.btn_save_counting_rules.clicked.connect(lambda: self.save_counting_rules(show_popup=True))
+        cr_btn_row.addWidget(self.btn_save_counting_rules)
+        cr_lay.addLayout(cr_btn_row)
+        lay.addWidget(cr_grp)
+
+        # ---- Section B: National Holiday Management ----
+        hol_grp = QtWidgets.QGroupBox("🎌 國定假日管理（每週折抵 2 診，同週多國假上限僅折抵一次）")
+        hg_outer = QtWidgets.QVBoxLayout(hol_grp)
+        hg_outer.setSpacing(6)
+        hol_rule_lbl = QtWidgets.QLabel(
+            "規則說明：由 leader 標記國定假日後，該週（週日～週六）所有助理各折抵 2 診；"
+            "同一週若有多個國定假日仍只折抵一次（上限 2 診）。當日是否開診或休診依診所行事曆設定。"
+        )
+        hol_rule_lbl.setWordWrap(True)
+        hol_rule_lbl.setObjectName("MutedText")
+        hg_outer.addWidget(hol_rule_lbl)
+
+        hg_lay = QtWidgets.QHBoxLayout()
         self.hol_status_lbl = QtWidgets.QLabel("")
         self.hol_status_lbl.setWordWrap(True)
         hg_lay.addWidget(self.hol_status_lbl, 1)
-        hol_btn = QtWidgets.QPushButton("🎌 編輯本月國定假日日期")
+        hol_btn = QtWidgets.QPushButton("🎌 編輯國定假日日期")
         hol_btn.setObjectName("PrimaryBtn")
         hol_btn.clicked.connect(self._open_holiday_dialog)
         hg_lay.addWidget(hol_btn)
+        hg_outer.addLayout(hg_lay)
         lay.addWidget(hol_grp)
-        lay.addStretch(1)
+
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
+
+    def _update_counting_badges(self) -> None:
+        pairs = [
+            (self.badge_handoff_1630, self.chk_handoff_1630_confirmed.isChecked()),
+            (self.badge_min_one_avail, self.chk_min_one_confirmed.isChecked()),
+            (self.badge_hol_pol, self.chk_holiday_policy_confirmed.isChecked()),
+            (self.badge_ww_pol, self.chk_whole_week_leave_confirmed.isChecked()),
+        ]
+        for badge, confirmed in pairs:
+            txt, style = _make_pending_badge(confirmed)
+            badge.setText(txt)
+            badge.setStyleSheet(style)
+
+    def _on_surplus_11_toggled(self, checked: bool) -> None:
+        state = self.get_state()
+        if state.finalized:
+            self.chk_allow_surplus_11.blockSignals(True)
+            self.chk_allow_surplus_11.setChecked(
+                bool((state.counting_rules or {}).get("allow_surplus_11_proviso", False))
+            )
+            self.chk_allow_surplus_11.blockSignals(False)
+            show_finalized_locked_info(self, "已定案鎖死", "本月班表已定案鎖死，無法修改計次規則。")
+            return
+        cr = dict(default_counting_rules())
+        if isinstance(state.counting_rules, dict):
+            cr.update(state.counting_rules)
+        cr["allow_surplus_11_proviso"] = bool(checked)
+        state.counting_rules = cr
+        self.on_state_changed(False)
+
+    def save_counting_rules(self, show_popup: bool = False) -> None:
+        state = self.get_state()
+        if state.finalized:
+            if show_popup:
+                show_finalized_locked_info(self, "已定案鎖死", "本月班表已定案鎖死，無法修改計次規則。")
+            return
+        cr = dict(default_counting_rules())
+        if isinstance(state.counting_rules, dict):
+            cr.update(state.counting_rules)
+        cr["handoff_1630_count_mode"] = str(self.cb_handoff_1630.currentData() or "combined")
+        cr["handoff_1630_confirmed"] = bool(self.chk_handoff_1630_confirmed.isChecked())
+        cr["duty_counts_as_clinic"] = False
+        cr["duty_counts_as_clinic_confirmed"] = True
+        cr["require_min_one_clinic_on_available_day"] = bool(self.cb_min_one_avail.currentData())
+        cr["require_min_one_clinic_on_available_day_confirmed"] = bool(self.chk_min_one_confirmed.isChecked())
+        cr["holiday_open_policy_confirmed"] = bool(self.chk_holiday_policy_confirmed.isChecked())
+        cr["whole_week_leave_policy_confirmed"] = bool(self.chk_whole_week_leave_confirmed.isChecked())
+        cr["allow_surplus_11_proviso"] = bool(self.chk_allow_surplus_11.isChecked())
+        state.counting_rules = cr
+        self.on_state_changed(False)
+        if show_popup and popups_enabled(self):
+            QtWidgets.QMessageBox.information(self, "已儲存", "計次規則設定已更新，請重新執行排班以套用新口徑。")
 
     def _open_holiday_dialog(self) -> None:
         from .dialogs import HolidayManagerDialog
@@ -462,66 +727,57 @@ class SettingsTab(QtWidgets.QWidget):
 
     def _refresh_role_tab(self) -> None:
         state = self.get_state()
-        clear_layout(self.role_grid)
-        self._role_widgets.clear()
 
-        for c, h in enumerate(["時段", "角色", "需求狀態", "人數", "允許與跟診兼任", "開始時間", "結束時間"]):
-            hl = QtWidgets.QLabel(f"<b>{h}</b>")
-            self.role_grid.addWidget(hl, 0, c)
+        # Refresh Counting Rules widgets from state.counting_rules
+        cr = dict(default_counting_rules())
+        if isinstance(state.counting_rules, dict):
+            cr.update(state.counting_rules)
 
-        r_idx = 1
-        for p in PERIODS:
-            for rt in ACTIVE_ROLE_TYPES:
-                key = f"{p}_{rt}"
-                rr = state.role_rules[key]
-                st_cb = QtWidgets.QComboBox()
-                for code, lbl in [("unset", "未設定"), ("disabled", "不需要"), ("enabled", "需要")]:
-                    st_cb.addItem(lbl, code)
-                st_cb.setCurrentIndex(max(0, st_cb.findData(rr.status)))
-                cnt_sp = QtWidgets.QSpinBox()
-                cnt_sp.setRange(0, 5)
-                cnt_sp.setValue(rr.required_count)
-                conc_cb = QtWidgets.QCheckBox("可兼任")
-                conc_cb.setChecked(rr.allow_concurrent_chairside)
-                se = QtWidgets.QLineEdit(rr.start_time)
-                se.setFixedWidth(64)
-                ee = QtWidgets.QLineEdit(rr.end_time)
-                ee.setFixedWidth(64)
+        self.cb_handoff_1630.blockSignals(True)
+        idx_h = self.cb_handoff_1630.findData(cr.get("handoff_1630_count_mode", "combined"))
+        self.cb_handoff_1630.setCurrentIndex(max(0, idx_h))
+        self.cb_handoff_1630.blockSignals(False)
 
-                self.role_grid.addWidget(QtWidgets.QLabel(PERIOD_LABELS[p]), r_idx, 0)
-                self.role_grid.addWidget(QtWidgets.QLabel(rr.label), r_idx, 1)
-                self.role_grid.addWidget(st_cb, r_idx, 2)
-                self.role_grid.addWidget(cnt_sp, r_idx, 3)
-                self.role_grid.addWidget(conc_cb, r_idx, 4)
-                self.role_grid.addWidget(se, r_idx, 5)
-                self.role_grid.addWidget(ee, r_idx, 6)
-                self._role_widgets[key] = {"st": st_cb, "cnt": cnt_sp, "conc": conc_cb, "s": se, "e": ee}
-                r_idx += 1
+        self.cb_min_one_avail.blockSignals(True)
+        idx_m = self.cb_min_one_avail.findData(bool(cr.get("require_min_one_clinic_on_available_day", True)))
+        self.cb_min_one_avail.setCurrentIndex(max(0, idx_m))
+        self.cb_min_one_avail.blockSignals(False)
 
-        if hasattr(self, "hol_status_lbl"):
-            hw = state.holiday_weeks()
-            if hw:
-                hw_str = "、".join(f"第{w}週 ({'／'.join(items)})" for w, items in sorted(hw.items()))
-                self.hol_status_lbl.setText(
-                    f"本月國定假日週：{hw_str} → 該週上限 {state.holiday_weekly_clinic_cap} 診；其餘週維持至多 12 診。"
-                )
-            else:
-                self.hol_status_lbl.setText("本月目前未設定國定假日 → 所有週維持每位助理至多 12 診。")
+        self.chk_allow_surplus_11.blockSignals(True)
+        self.chk_allow_surplus_11.setChecked(bool(cr.get("allow_surplus_11_proviso", False)))
+        self.chk_allow_surplus_11.blockSignals(False)
 
-    def _save_roles(self) -> None:
-        state = self.get_state()
-        if state.finalized:
-            show_finalized_locked_info(self, "已定案鎖死", "本月班表已定案鎖死，無法修改值日生規則。")
-            return
-        for key, w in self._role_widgets.items():
-            rr = state.role_rules[key]
-            rr.status = w["st"].currentData()
-            rr.required_count = w["cnt"].value()
-            rr.allow_concurrent_chairside = w["conc"].isChecked()
-            rr.start_time = w["s"].text().strip()
-            rr.end_time = w["e"].text().strip()
-        self.on_state_changed(False)
-        QtWidgets.QMessageBox.information(self, "已儲存", "值日生規則已更新。")
+        for chk, key in [
+            (self.chk_handoff_1630_confirmed, "handoff_1630_confirmed"),
+            (self.chk_min_one_confirmed, "require_min_one_clinic_on_available_day_confirmed"),
+            (self.chk_holiday_policy_confirmed, "holiday_open_policy_confirmed"),
+            (self.chk_whole_week_leave_confirmed, "whole_week_leave_policy_confirmed"),
+        ]:
+            chk.blockSignals(True)
+            chk.setChecked(bool(cr.get(key, False)))
+            chk.blockSignals(False)
+        self._update_counting_badges()
+
+        # Refresh National Holidays summary (synced with state.national_holidays, grouped by Sun-Sat week)
+        nat_hols = sync_national_holidays(state)
+        window = self.window()
+        if hasattr(window, "_active_cycle_week_keys"):
+            weeks = set(window._active_cycle_week_keys())
+            nat_hols = [d for d in nat_hols if week_key_for_date(d) in weeks]
+        if nat_hols:
+            by_wk: dict[str, list[str]] = {}
+            for d_iso in nat_hols:
+                wk = week_key_for_date(d_iso)
+                d_obj = dt.date.fromisoformat(d_iso)
+                lbl = state.holiday_dates.get(d_iso, "國定假日")
+                by_wk.setdefault(wk, []).append(f"{d_obj.month}/{d_obj.day} {lbl}")
+            wk_parts = [
+                f"{format_week_label(wk, include_cycle=False)}（{'、'.join(items)} → 折抵 2 診）"
+                for wk, items in sorted(by_wk.items())
+            ]
+            self.hol_status_lbl.setText("目前標記國定假日：" + " ｜ ".join(wk_parts))
+        else:
+            self.hol_status_lbl.setText("目前未標記國定假日 → 各週無國定假日折抵（各助理基準診數減去特休折抵）。")
 
     # ------------------------------------------------------------------
     # Sub-tab 4: Departed Doctors (Delete) & Departed Assistants (Hide/Archive)
@@ -535,6 +791,7 @@ class SettingsTab(QtWidgets.QWidget):
             "助理離職一律採「隱藏封存」，不列入自動排班與月曆名單，但完整保留於歷史班表與年度考核統計。"
         )
         note.setWordWrap(True)
+        note.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Minimum)
         note.setStyleSheet(
             f"background:{COLORS['primary_soft']}; color:{COLORS['text']}; padding:8px; "
             f"border:1px solid {COLORS['primary']}; border-radius:4px;"
@@ -600,7 +857,7 @@ class SettingsTab(QtWidgets.QWidget):
         self.archive_doc_table.setRowCount(len(docs))
         for r, dr in enumerate(docs):
             st_txt = "參加排診" if (dr.active and not dr.archived) else "未參加排診"
-            vals = [dr.code, dr.name, st_txt, f"{doc_counts.get(dr.code, 0)} 診"]
+            vals = [dr.code, format_doctor_display(dr.code, dr.name), st_txt, f"{doc_counts.get(dr.code, 0)} 診"]
             for c, v in enumerate(vals):
                 it = QtWidgets.QTableWidgetItem(v)
                 it.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
@@ -619,11 +876,12 @@ class SettingsTab(QtWidgets.QWidget):
                 st_txt = "在職"
             else:
                 st_txt = "停用"
+            total_lv = leave_counts.get(a.name, 0) + len(a.scheduled_off_dates) + len(a.annual_leave_dates)
             vals = [
                 a.name,
                 st_txt,
                 "是" if a.is_independent else "否",
-                f"{leave_counts.get(a.name, 0)} 筆",
+                f"{total_lv} 筆",
             ]
             for c, v in enumerate(vals):
                 it = QtWidgets.QTableWidgetItem(v)
@@ -644,7 +902,7 @@ class SettingsTab(QtWidgets.QWidget):
             ans = QtWidgets.QMessageBox.warning(
                 self,
                 "確認刪除離職醫師",
-                f"確定要從本月刪除「{rule.code} {rule.name}」醫師檔與其本月門診嗎？\n（已定案的歷史月份記錄不受影響。）",
+                f"確定要從本月刪除「{format_doctor_display(rule.code, rule.name)}」醫師檔與其本月門診嗎？\n（已定案的歷史月份記錄不受影響。）",
                 QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.Cancel,
                 QtWidgets.QMessageBox.StandardButton.Cancel,
             )

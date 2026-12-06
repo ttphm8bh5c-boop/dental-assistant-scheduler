@@ -2,13 +2,27 @@
 
 from __future__ import annotations
 
+import datetime as dt
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional, Union
 
 from PySide6 import QtCore, QtGui, QtPrintSupport, QtWidgets
 
-from dental_scheduler.models import AppState, check_result_freshness, month_week_labels
-from dental_scheduler.print_sheet import generate_qt_printable_html, save_printable_html
+from dental_scheduler.models import (
+    AppState,
+    check_result_freshness,
+    cycle_date_range,
+    cycle_index_for_date,
+    format_week_label,
+    week_key_for_date,
+)
+from dental_scheduler.print_sheet import (
+    export_weeks_pdf as _export_weeks_pdf_core,
+    format_result_status_badge,
+    render_weeks_to_painter_device,
+    resolve_week_keys,
+    save_printable_html,
+)
 from dental_scheduler.solver import ScheduleResult
 from .theme import app_export_dir
 
@@ -18,6 +32,7 @@ def _require_fresh_for_output(
     result: Optional[ScheduleResult],
     allow_stale: bool = False,
     adjacent_states: Optional[list[AppState]] = None,
+    target_week_keys: Optional[list[str]] = None,
 ) -> None:
     """Enforce verified fresh result before rendering/printing/exporting PDF unless allow_stale=True."""
     if allow_stale:
@@ -27,7 +42,7 @@ def _require_fresh_for_output(
             raise ValueError("尚未產生排班結果，無法列印或匯出 PDF。")
         return
     freshness, reason = check_result_freshness(
-        state, result, adjacent_states=adjacent_states
+        state, result, adjacent_states=adjacent_states, target_week_keys=target_week_keys
     )
     if freshness != "fresh":
         raise ValueError(f"無法輸出列印／PDF（{reason}），請先重新排班後再輸出。")
@@ -47,81 +62,114 @@ def render_schedule_to_printer(
     show_time_hints: bool = True,
     allow_stale: bool = False,
     adjacent_states: Optional[list[AppState]] = None,
+    week_keys: Optional[Iterable[Union[str, dt.date]]] = None,
 ) -> None:
-    """Render clinic weekly A4 sheet(s) cleanly onto a Qt QPrinter (Preview, Printer, or PDF)."""
+    """Render clinic weekly A4 sheet(s) strictly 1 week per page onto a Qt QPrinter."""
+    target_weeks = resolve_week_keys(state, week_keys=week_keys, week_indices=week_indices, result=result)
     _require_fresh_for_output(
-        state, result, allow_stale=allow_stale, adjacent_states=adjacent_states
+        state, result, allow_stale=allow_stale, adjacent_states=adjacent_states,
+        target_week_keys=target_weeks,
     )
-    html_str = generate_qt_printable_html(
+    render_weeks_to_painter_device(
+        printer,
         state,
         result,
-        week_indices=week_indices,
+        week_keys=target_weeks,
         show_time_hints=show_time_hints,
+        adjacent_states=adjacent_states,
     )
-    doc = QtGui.QTextDocument()
-    doc.setDocumentMargin(0)
-    page_rect = printer.pageRect(QtPrintSupport.QPrinter.Unit.Point)
-    doc.setPageSize(QtCore.QSizeF(page_rect.width(), page_rect.height()))
-    doc.setHtml(html_str)
-    doc.print_(printer)
 
 
 def export_schedule_pdf(
     state: AppState,
     result: Optional[ScheduleResult],
-    filepath: str,
+    filepath: Union[str, Path],
     week_indices: Optional[list[int]] = None,
     show_time_hints: bool = True,
     allow_stale: bool = False,
     adjacent_states: Optional[list[AppState]] = None,
+    week_keys: Optional[Iterable[Union[str, dt.date]]] = None,
 ) -> str:
-    """Export clinic weekly roster directly to a native A4 PDF file."""
+    """Export clinic weekly roster directly to a native A4 portrait PDF file (strictly 1 week per page)."""
+    target_weeks = resolve_week_keys(state, week_keys=week_keys, week_indices=week_indices, result=result)
     _require_fresh_for_output(
-        state, result, allow_stale=allow_stale, adjacent_states=adjacent_states
+        state, result, allow_stale=allow_stale, adjacent_states=adjacent_states,
+        target_week_keys=target_weeks,
     )
-    out = Path(filepath)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    printer = QtPrintSupport.QPrinter(QtPrintSupport.QPrinter.PrinterMode.HighResolution)
-    printer.setOutputFormat(QtPrintSupport.QPrinter.OutputFormat.PdfFormat)
-    printer.setOutputFileName(str(out))
-    _configure_a4_printer(printer)
-    render_schedule_to_printer(
-        printer,
+    return _export_weeks_pdf_core(
         state,
         result,
-        week_indices=week_indices,
+        output_path=filepath,
+        week_keys=target_weeks,
+        show_time_hints=show_time_hints,
+        allow_stale=True,  # already checked above
+        adjacent_states=adjacent_states,
+    )
+
+
+def export_weeks_pdf(
+    state: AppState,
+    result: Optional[ScheduleResult],
+    output_path: Union[str, Path],
+    week_keys: Optional[Iterable[Union[str, dt.date]]] = None,
+    show_time_hints: bool = True,
+    allow_stale: bool = False,
+    adjacent_states: Optional[list[AppState]] = None,
+) -> str:
+    """Export specified Sun-Sat week_keys (or all month weeks) to A4 portrait PDF (1 week per page)."""
+    return export_schedule_pdf(
+        state,
+        result,
+        filepath=output_path,
+        week_keys=week_keys,
         show_time_hints=show_time_hints,
         allow_stale=allow_stale,
         adjacent_states=adjacent_states,
     )
-    return str(out)
 
 
 class PrintPreviewDialog(QtWidgets.QDialog):
-    """Native Qt 6 A4 Weekly Roster Print Preview matching clinic's paper layout."""
+    """Native Qt 6 A4 Weekly Roster Print Preview matching the clinic's paper layout."""
 
     def __init__(
         self,
-        parent: QtWidgets.QWidget,
+        parent: Optional[QtWidgets.QWidget],
         state: AppState,
         result: Optional[ScheduleResult],
         allow_stale: bool = False,
         adjacent_states: Optional[list[AppState]] = None,
+        initial_week_key: Optional[str] = None,
+        week_keys: Optional[Iterable[Union[str, dt.date]]] = None,
     ):
+        target_weeks = resolve_week_keys(state, week_keys=week_keys, result=result)
         _require_fresh_for_output(
-            state, result, allow_stale=allow_stale, adjacent_states=adjacent_states
+            state, result, allow_stale=allow_stale, adjacent_states=adjacent_states,
+            target_week_keys=target_weeks,
         )
         super().__init__(parent)
         self.state = state
         self.result = result
         self.allow_stale = allow_stale
         self.adjacent_states = adjacent_states
-        self._week_labels = month_week_labels(state.year, state.month, exclude_sunday=True)
-        self._week_keys = sorted(self._week_labels.keys())
-        self._selected_week: Optional[int] = self._week_keys[0] if self._week_keys else None  # None = all weeks
-        self._week_btns: dict[Optional[int], QtWidgets.QPushButton] = {}
 
-        self.setWindowTitle(f"預覽列印 — {state.year} 年 {state.month} 月診所週班表 (A4)")
+        self._week_keys = target_weeks
+        self._week_labels: dict[str, str] = {
+            wk: format_week_label(wk, include_cycle=True) for wk in self._week_keys
+        }
+        self._cycle_index: int = (
+            cycle_index_for_date(self._week_keys[0]) if self._week_keys else 1
+        )
+        cs_d, ce_d = cycle_date_range(self._cycle_index)
+        self._cycle_start: dt.date = cs_d
+        self._cycle_end: dt.date = ce_d
+        self._selected_week: Optional[str] = None  # Default: show full 4-week rolling cycle (4 pages)
+        self._week_btns: dict[Optional[str], QtWidgets.QPushButton] = {}
+
+        self._status_badge = format_result_status_badge(result)
+        badge_suffix = f" 【{self._status_badge['text']}】" if self._status_badge else ""
+        self.setWindowTitle(
+            f"預覽列印 — 第 {self._cycle_index} 週期 ({cs_d.month}/{cs_d.day}–{ce_d.month}/{ce_d.day} 四週變形班表) (A4 直式){badge_suffix}"
+        )
         self.resize(1120, 820)
 
         self.printer = QtPrintSupport.QPrinter(QtPrintSupport.QPrinter.PrinterMode.HighResolution)
@@ -129,47 +177,58 @@ class PrintPreviewDialog(QtWidgets.QDialog):
 
         self._build_ui()
 
+        if initial_week_key:
+            self.focus_week(initial_week_key)
+
     def _build_ui(self) -> None:
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
 
-        # Toolbar row 1: Week switcher + time hint toggle + actions
+        # Toolbar row 1: Week switcher + special start-time toggle
         bar = QtWidgets.QFrame()
         bar.setObjectName("Card")
-        b_lay = QtWidgets.QHBoxLayout(bar)
-        b_lay.setContentsMargins(10, 6, 10, 6)
-        b_lay.setSpacing(6)
+        self._week_bar_layout = QtWidgets.QHBoxLayout(bar)
+        self._week_bar_layout.setContentsMargins(10, 6, 10, 6)
+        self._week_bar_layout.setSpacing(6)
 
-        prev_btn = QtWidgets.QPushButton("◀ 上一週")
-        prev_btn.clicked.connect(lambda: self._step_week(-1))
-        b_lay.addWidget(prev_btn)
+        self.cycle_badge_lbl = QtWidgets.QLabel(
+            f"🔄 第 {self._cycle_index} 週期 ({self._cycle_start.month}/{self._cycle_start.day}–{self._cycle_end.month}/{self._cycle_end.day}｜四週變形)"
+        )
+        self.cycle_badge_lbl.setStyleSheet(
+            "background:#EDE9FE; color:#5B21B6; font-weight:700; padding:3px 7px; border-radius:4px;"
+        )
+        self._week_bar_layout.addWidget(self.cycle_badge_lbl)
 
-        for w_idx in self._week_keys:
-            btn = QtWidgets.QPushButton(self._week_labels[w_idx])
-            btn.clicked.connect(lambda _c=False, w=w_idx: self._select_week(w))
-            b_lay.addWidget(btn)
-            self._week_btns[w_idx] = btn
+        self.prev_btn = QtWidgets.QPushButton("◀ 上一週")
+        self.prev_btn.clicked.connect(lambda: self._step_week(-1))
+        self._week_bar_layout.addWidget(self.prev_btn)
 
-        next_btn = QtWidgets.QPushButton("下一週 ▶")
-        next_btn.clicked.connect(lambda: self._step_week(1))
-        b_lay.addWidget(next_btn)
+        self._week_btns_container = QtWidgets.QWidget()
+        self._week_btns_layout = QtWidgets.QHBoxLayout(self._week_btns_container)
+        self._week_btns_layout.setContentsMargins(0, 0, 0, 0)
+        self._week_btns_layout.setSpacing(4)
+        self._week_bar_layout.addWidget(self._week_btns_container)
 
-        all_btn = QtWidgets.QPushButton("全部週次（整月）")
-        all_btn.clicked.connect(lambda: self._select_week(None))
-        b_lay.addWidget(all_btn)
-        self._week_btns[None] = all_btn
+        self.next_btn = QtWidgets.QPushButton("下一週 ▶")
+        self.next_btn.clicked.connect(lambda: self._step_week(1))
+        self._week_bar_layout.addWidget(self.next_btn)
 
-        b_lay.addStretch()
+        self.all_btn = QtWidgets.QPushButton(f"本週期全部 {len(self._week_keys)} 週（{len(self._week_keys)} 頁）")
+        self.all_btn.clicked.connect(lambda: self._select_week(None))
+        self._week_bar_layout.addWidget(self.all_btn)
 
-        self.time_hints_cb = QtWidgets.QCheckBox("顯示自訂時間 (▲16:30)")
+        self._week_bar_layout.addStretch()
+
+        self.time_hints_cb = QtWidgets.QCheckBox("顯示特殊起始時間 (如 16:30)")
         self.time_hints_cb.setChecked(True)
         self.time_hints_cb.stateChanged.connect(self._refresh_preview)
-        b_lay.addWidget(self.time_hints_cb)
+        self._week_bar_layout.addWidget(self.time_hints_cb)
 
         lay.addWidget(bar)
+        self._rebuild_week_buttons()
 
-        # Toolbar row 2: Zoom + Print + PDF + HTML
+        # Toolbar row 2: Zoom + Print + PDF (1-week & multi-week) + HTML
         bar2 = QtWidgets.QFrame()
         bar2.setObjectName("SubCard")
         b2 = QtWidgets.QHBoxLayout(bar2)
@@ -179,24 +238,41 @@ class PrintPreviewDialog(QtWidgets.QDialog):
         b2.addWidget(QtWidgets.QLabel("檢視縮放："))
         fit_w = QtWidgets.QPushButton("符合寬度")
         fit_p = QtWidgets.QPushButton("整頁預覽")
-        zin = QtWidgets.QPushButton("🔍+")
-        zout = QtWidgets.QPushButton("🔍-")
+        zin = QtWidgets.QPushButton("放大")
+        zout = QtWidgets.QPushButton("縮小")
         b2.addWidget(fit_w)
         b2.addWidget(fit_p)
         b2.addWidget(zin)
         b2.addWidget(zout)
+        if self._status_badge:
+            self.status_badge_lbl = QtWidgets.QLabel(f"【{self._status_badge['text']}】")
+            kind_colors = {
+                "formal": ("#DCFCE7", "#166534"),
+                "diagnostic": ("#EDE9FE", "#5B21B6"),
+                "trial": ("#FEF3C7", "#92400E"),
+                "warn": ("#FEE2E2", "#991B1B"),
+            }
+            bg_c, fg_c = kind_colors.get(self._status_badge["kind"], ("#F1F5F9", "#0F172A"))
+            self.status_badge_lbl.setStyleSheet(
+                f"background:{bg_c}; color:{fg_c}; font-weight:700; padding:2px 6px; border-radius:4px;"
+            )
+            b2.addWidget(self.status_badge_lbl)
         b2.addStretch()
 
-        html_btn = QtWidgets.QPushButton("💾 另存列印檔 (.html)")
+        html_btn = QtWidgets.QPushButton("另存列印檔 (.html)")
         html_btn.clicked.connect(self._save_html)
         b2.addWidget(html_btn)
 
-        pdf_btn = QtWidgets.QPushButton("📄 匯出 A4 PDF")
-        pdf_btn.setObjectName("PrimaryBtn")
-        pdf_btn.clicked.connect(self._export_pdf)
-        b2.addWidget(pdf_btn)
+        self.pdf_btn = QtWidgets.QPushButton("匯出目前預覽 PDF")
+        self.pdf_btn.setObjectName("PrimaryBtn")
+        self.pdf_btn.clicked.connect(self._export_pdf)
+        b2.addWidget(self.pdf_btn)
 
-        print_btn = QtWidgets.QPushButton("🖨️ 直接列印")
+        self.pdf_all_btn = QtWidgets.QPushButton(f"匯出本週期 {len(self._week_keys)} 週 A4 PDF")
+        self.pdf_all_btn.clicked.connect(self._export_all_weeks_pdf)
+        b2.addWidget(self.pdf_all_btn)
+
+        print_btn = QtWidgets.QPushButton("直接列印")
         print_btn.setObjectName("SuccessBtn")
         print_btn.clicked.connect(self._print_direct)
         b2.addWidget(print_btn)
@@ -219,11 +295,44 @@ class PrintPreviewDialog(QtWidgets.QDialog):
         self._update_week_btn_styles()
         self.preview.fitToWidth()
 
-    def _target_week_indices(self) -> Optional[list[int]]:
-        return None if self._selected_week is None else [self._selected_week]
+    def _rebuild_week_buttons(self) -> None:
+        while self._week_btns_layout.count():
+            item = self._week_btns_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._week_btns = {None: self.all_btn}
+        for wk in self._week_keys:
+            lbl = self._week_labels.get(wk, format_week_label(wk, include_cycle=True))
+            btn = QtWidgets.QPushButton(lbl)
+            btn.clicked.connect(lambda _c=False, k=wk: self._select_week(k))
+            self._week_btns_layout.addWidget(btn)
+            self._week_btns[wk] = btn
 
-    def _select_week(self, week_idx: Optional[int]) -> None:
-        self._selected_week = week_idx
+    @property
+    def selected_week_key(self) -> Optional[str]:
+        """Currently focused Sunday week_key, or None when showing all weeks."""
+        return self._selected_week
+
+    def focus_week(self, week_key: Union[str, int, dt.date]) -> None:
+        """Jump directly to a specific Sun-Sat week (by Sunday week_key, any date, or legacy week index)."""
+        resolved = resolve_week_keys(self.state, week_keys=[week_key])
+        if not resolved:
+            return
+        wk = resolved[0]
+        if wk not in self._week_keys:
+            self._week_keys = sorted(set(self._week_keys) | {wk})
+            self._week_labels[wk] = format_week_label(wk, include_cycle=True)
+            self._rebuild_week_buttons()
+        self._select_week(wk)
+
+    def _target_week_keys(self) -> list[str]:
+        if self._selected_week is None:
+            return list(self._week_keys)
+        return [self._selected_week]
+
+    def _select_week(self, week_key: Optional[str]) -> None:
+        self._selected_week = week_key
         self._update_week_btn_styles()
         self._refresh_preview()
 
@@ -253,7 +362,7 @@ class PrintPreviewDialog(QtWidgets.QDialog):
             printer,
             self.state,
             self.result,
-            week_indices=self._target_week_indices(),
+            week_keys=self._target_week_keys(),
             show_time_hints=self.time_hints_cb.isChecked(),
             allow_stale=self.allow_stale,
             adjacent_states=self.adjacent_states,
@@ -261,13 +370,17 @@ class PrintPreviewDialog(QtWidgets.QDialog):
 
     def _print_direct(self) -> None:
         dlg = QtPrintSupport.QPrintDialog(self.printer, self)
-        dlg.setWindowTitle("列印週班表")
+        dlg.setWindowTitle("列印診所紙本週班表")
         if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
             self._on_paint_requested(self.printer)
 
     def _export_pdf(self) -> None:
-        suffix = "整月" if self._selected_week is None else f"第{self._selected_week}週"
-        default_name = str(app_export_dir() / f"{self.state.year}年{self.state.month}月_{suffix}_週班表.pdf")
+        weeks = self._target_week_keys()
+        suffix = f"全部{len(weeks)}週" if self._selected_week is None else f"週_{self._selected_week}"
+        default_name = str(
+            app_export_dir()
+            / f"第{self._cycle_index}週期_{self._cycle_start.strftime('%Y%m%d')}-{self._cycle_end.strftime('%Y%m%d')}_{suffix}_變形週班表.pdf"
+        )
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "匯出 A4 PDF", default_name, "PDF 文件 (*.pdf)")
         if not path:
             return
@@ -275,16 +388,50 @@ class PrintPreviewDialog(QtWidgets.QDialog):
             self.state,
             self.result,
             path,
-            week_indices=self._target_week_indices(),
+            week_keys=weeks,
             show_time_hints=self.time_hints_cb.isChecked(),
             allow_stale=self.allow_stale,
             adjacent_states=self.adjacent_states,
         )
-        QtWidgets.QMessageBox.information(self, "匯出成功", f"已匯出 A4 PDF：\n{out}")
+        QtWidgets.QMessageBox.information(
+            self,
+            "匯出成功",
+            f"已匯出 A4 直式 PDF（共 {len(weeks)} 頁）：\n{out}",
+        )
+
+    def _export_all_weeks_pdf(self) -> None:
+        weeks = list(self._week_keys)
+        default_name = str(
+            app_export_dir()
+            / f"第{self._cycle_index}週期_{self._cycle_start.strftime('%Y%m%d')}-{self._cycle_end.strftime('%Y%m%d')}_全部{len(weeks)}週_變形週班表.pdf"
+        )
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "匯出本週期全部週次 A4 PDF", default_name, "PDF 文件 (*.pdf)"
+        )
+        if not path:
+            return
+        out = export_schedule_pdf(
+            self.state,
+            self.result,
+            path,
+            week_keys=weeks,
+            show_time_hints=self.time_hints_cb.isChecked(),
+            allow_stale=self.allow_stale,
+            adjacent_states=self.adjacent_states,
+        )
+        QtWidgets.QMessageBox.information(
+            self,
+            "匯出成功",
+            f"已匯出本週期全部週次 A4 直式 PDF（共 {len(weeks)} 頁）：\n{out}",
+        )
 
     def _save_html(self) -> None:
-        suffix = "整月" if self._selected_week is None else f"第{self._selected_week}週"
-        default_name = str(app_export_dir() / f"{self.state.year}年{self.state.month}月_{suffix}_週班表.html")
+        weeks = self._target_week_keys()
+        suffix = f"全部{len(weeks)}週" if self._selected_week is None else f"週_{self._selected_week}"
+        default_name = str(
+            app_export_dir()
+            / f"第{self._cycle_index}週期_{self._cycle_start.strftime('%Y%m%d')}-{self._cycle_end.strftime('%Y%m%d')}_{suffix}_變形週班表.html"
+        )
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "另存列印網頁", default_name, "HTML 列印檔 (*.html)")
         if not path:
             return
@@ -292,7 +439,9 @@ class PrintPreviewDialog(QtWidgets.QDialog):
             self.state,
             self.result,
             path,
-            week_indices=self._target_week_indices(),
+            week_keys=weeks,
             show_time_hints=self.time_hints_cb.isChecked(),
+            allow_stale=self.allow_stale,
+            adjacent_states=self.adjacent_states,
         )
         QtWidgets.QMessageBox.information(self, "儲存成功", f"已儲存列印檔：\n{out}")

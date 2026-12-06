@@ -1,4 +1,4 @@
-"""Tab 4: Rules & Personnel Settings (醫師規則 / 助理名單與資格 / 值日生與櫃台)."""
+"""Tab 4: Rules & Personnel Settings (醫師規則 / 助理名單與資格 / 排班規則說明)."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ LABEL_TO_ROLE_STATUS = {v: k for k, v in ROLE_STATUS_LABELS.items()}
 
 
 class SettingsTab(tk.Frame):
-    """Configuration console for doctors, assistants, and counter/duty role rules."""
+    """Configuration console for doctors, assistants, and scheduling policy notes."""
 
     def __init__(
         self,
@@ -73,7 +73,7 @@ class SettingsTab(tk.Frame):
 
         self.sub_nb.add(self.doc_tab, text="  🩺 醫師規則  ")
         self.sub_nb.add(self.asst_tab, text="  👩‍⚕️ 助理名單與資格  ")
-        self.sub_nb.add(self.role_tab, text="  🧾 值日生與櫃台  ")
+        self.sub_nb.add(self.role_tab, text="  📋 排班規則說明  ")
 
         self._build_doctors_subtab()
         self._build_assistants_subtab()
@@ -272,8 +272,6 @@ class SettingsTab(tk.Frame):
 
         self.a_active_var = tk.BooleanVar(value=True)
         self.a_indep_var = tk.BooleanVar(value=True)
-        self.a_counter_var = tk.BooleanVar(value=True)
-        self.a_duty_var = tk.BooleanVar(value=True)
         self.a_target_var = tk.IntVar(value=12)
         self.a_daily_var = tk.DoubleVar(value=9.0)
         self.a_weekly_var = tk.DoubleVar(value=40.0)
@@ -282,9 +280,7 @@ class SettingsTab(tk.Frame):
         flags = tk.Frame(right, bg=COLORS["surface"])
         flags.pack(fill="x", pady=4)
         tk.Checkbutton(flags, text="✅ 在職啟用（列入排班）", variable=self.a_active_var, bg=COLORS["surface"], font=FONTS["body_bold"]).pack(side="left", padx=(0, 16))
-        tk.Checkbutton(flags, text="⭐ 可獨立跟診", variable=self.a_indep_var, bg=COLORS["surface"], font=FONTS["body_bold"]).pack(side="left", padx=(0, 16))
-        tk.Checkbutton(flags, text="🖥️ 可站櫃台", variable=self.a_counter_var, bg=COLORS["surface"], font=FONTS["body"]).pack(side="left", padx=(0, 16))
-        tk.Checkbutton(flags, text="🧹 可當值日生", variable=self.a_duty_var, bg=COLORS["surface"], font=FONTS["body"]).pack(side="left")
+        tk.Checkbutton(flags, text="⭐ 可獨立跟診", variable=self.a_indep_var, bg=COLORS["surface"], font=FONTS["body_bold"]).pack(side="left")
 
         tk.Label(right, text="可跟診醫師資格：", bg=COLORS["surface"], fg=COLORS["text_muted"], font=FONTS["section"]).pack(anchor="w", pady=(14, 6))
         self.a_docs_frame = tk.Frame(right, bg=COLORS["surface"])
@@ -370,8 +366,6 @@ class SettingsTab(tk.Frame):
         self.asst_form_title.configure(text=f"👩‍⚕️ {a.name} — 資格與工時設定" + ("（試排預設）" if a.is_demo_profile else ""))
         self.a_active_var.set(a.active)
         self.a_indep_var.set(a.is_independent)
-        self.a_counter_var.set(a.can_counter)
-        self.a_duty_var.set(a.can_duty)
         self.a_target_var.set(a.weekly_target_clinics)
         self.a_daily_var.set(a.daily_max_hours)
         self.a_weekly_var.set(a.weekly_max_hours)
@@ -385,8 +379,6 @@ class SettingsTab(tk.Frame):
             return
         a.active = bool(self.a_active_var.get())
         a.is_independent = bool(self.a_indep_var.get())
-        a.can_counter = bool(self.a_counter_var.get())
-        a.can_duty = bool(self.a_duty_var.get())
         a.weekly_target_clinics = int(self.a_target_var.get())
         a.daily_max_hours = float(self.a_daily_var.get())
         a.weekly_max_hours = float(self.a_weekly_var.get())
@@ -410,8 +402,8 @@ class SettingsTab(tk.Frame):
             active=True,
             qualified_doctors=list(state.doctor_rules.keys()),
             is_independent=True,
-            can_counter=True,
-            can_duty=True,
+            can_counter=False,
+            can_duty=False,
             weekly_target_clinics=12,
             daily_max_hours=9.0,
             weekly_max_hours=40.0,
@@ -422,7 +414,7 @@ class SettingsTab(tk.Frame):
         self.on_state_changed(False)
 
     # ------------------------------------------------------------------
-    # Sub-tab 3: Counter & Duty Role Rules
+    # Sub-tab 3: Policy Notice (Retired Non-Chairside Roles)
     # ------------------------------------------------------------------
     def _build_roles_subtab(self) -> None:
         outer = tk.Frame(self.role_tab, bg=COLORS["bg"], padx=10, pady=10)
@@ -432,109 +424,36 @@ class SettingsTab(tk.Frame):
         hdr.pack(fill="x", pady=(0, 8))
         tk.Label(
             hdr,
-            text="🧾 值日生與櫃台規則（預設皆為「未設定」，啟用為「需要」後才會納入自動排班與缺口檢核）",
+            text="📋 排班規則說明（僅排定正式跟診助理；非跟診職務已自自動排班移除）",
             bg=COLORS["surface"],
             fg=COLORS["text"],
             font=FONTS["section"],
         ).pack(side="left")
 
-        ttk.Button(hdr, text="⚡ 儲存並重算班表", style="Success.TButton", command=lambda: self._save_role_rules(True)).pack(side="right", padx=(6, 0))
-        ttk.Button(hdr, text="💾 儲存職務規則", style="Primary.TButton", command=lambda: self._save_role_rules(False)).pack(side="right")
-
         self.role_grid_card = tk.Frame(outer, bg=COLORS["surface"], padx=14, pady=12, highlightbackground=COLORS["border"], highlightthickness=1)
         self.role_grid_card.pack(fill="both", expand=True)
 
     def _render_roles_subtab(self) -> None:
-        state = self.get_state()
         for w in self.role_grid_card.winfo_children():
             w.destroy()
         self._role_widgets.clear()
 
-        headers = ["診段", "職務類型", "啟用狀態", "每診需求人數", "可與跟診同時兼任", "開始時間", "結束時間"]
-        for c_idx, h in enumerate(headers):
-            tk.Label(
-                self.role_grid_card,
-                text=h,
-                bg="#EEF2F6",
-                fg=COLORS["text"],
-                font=FONTS["body_bold"],
-                padx=10,
-                pady=6,
-            ).grid(row=0, column=c_idx, sticky="ew", padx=2, pady=(0, 6))
-            self.role_grid_card.grid_columnconfigure(c_idx, weight=1)
-
-        row_idx = 1
-        for p in PERIODS:
-            for rt, zh in [("counter", "櫃台"), ("duty", "值日生")]:
-                key = f"{p}_{rt}"
-                rule = state.role_rules.get(key)
-                if rule is None:
-                    continue
-
-                v_status = tk.StringVar(value=ROLE_STATUS_LABELS.get(rule.status, "未設定"))
-                v_cnt = tk.IntVar(value=rule.required_count)
-                v_conc = tk.BooleanVar(value=rule.allow_concurrent_chairside)
-                v_start = tk.StringVar(value=rule.start_time)
-                v_end = tk.StringVar(value=rule.end_time)
-
-                tk.Label(self.role_grid_card, text=f"{PERIOD_LABELS[p]} ({p})", bg=COLORS["surface"], font=FONTS["body_bold"]).grid(row=row_idx, column=0, pady=6)
-                make_pill(
-                    self.role_grid_card,
-                    zh,
-                    COLORS["primary_soft"] if rt == "counter" else COLORS["purple_soft"],
-                    COLORS["primary"] if rt == "counter" else COLORS["purple"],
-                ).grid(row=row_idx, column=1, pady=6)
-
-                ttk.Combobox(
-                    self.role_grid_card,
-                    textvariable=v_status,
-                    values=["未設定", "不需要", "需要"],
-                    state="readonly",
-                    width=10,
-                ).grid(row=row_idx, column=2, pady=6)
-
-                ttk.Spinbox(self.role_grid_card, from_=1, to=4, textvariable=v_cnt, width=6).grid(row=row_idx, column=3, pady=6)
-                tk.Checkbutton(
-                    self.role_grid_card,
-                    text="允許兼任",
-                    variable=v_conc,
-                    bg=COLORS["surface"],
-                    activebackground=COLORS["surface"],
-                ).grid(row=row_idx, column=4, pady=6)
-                ttk.Entry(self.role_grid_card, textvariable=v_start, width=8).grid(row=row_idx, column=5, pady=6)
-                ttk.Entry(self.role_grid_card, textvariable=v_end, width=8).grid(row=row_idx, column=6, pady=6)
-
-                self._role_widgets[key] = {
-                    "status": v_status,
-                    "cnt": v_cnt,
-                    "conc": v_conc,
-                    "start": v_start,
-                    "end": v_end,
-                }
-                row_idx += 1
+        tk.Label(
+            self.role_grid_card,
+            text=(
+                "系統已依診所最新規範簡化為「跟診助理」自動排班：\n"
+                "• 舊版非跟診角色設定已停用並自設定介面移除，不計入每週診次、工時與缺口。\n"
+                "• 如需調整計次口徑與國定假日規則，請使用主要 Qt 桌面介面之「規則與人員設定」。"
+            ),
+            bg=COLORS["surface"],
+            fg=COLORS["text_muted"],
+            font=FONTS["body"],
+            justify="left",
+            anchor="nw",
+        ).pack(fill="x", anchor="w", pady=6)
 
     def _save_role_rules(self, resolve: bool) -> None:
-        state = self.get_state()
-        for key, w in self._role_widgets.items():
-            rule = state.role_rules.get(key)
-            if rule is None:
-                continue
-            s, e = w["start"].get().strip(), w["end"].get().strip()
-            try:
-                if hhmm_to_min(e) <= hhmm_to_min(s):
-                    raise ValueError(f"{key} 結束時間需晚於開始時間")
-            except Exception as exc:
-                messagebox.showerror("時間錯誤", str(exc), parent=self)
-                return
-            rule.status = LABEL_TO_ROLE_STATUS.get(w["status"].get(), "unset")
-            rule.required_count = int(w["cnt"].get())
-            rule.allow_concurrent_chairside = bool(w["conc"].get())
-            rule.start_time = s
-            rule.end_time = e
-
         self.on_state_changed(resolve)
-        if not resolve:
-            messagebox.showinfo("已儲存", "已儲存值日生與櫃台設定。", parent=self)
 
     # ------------------------------------------------------------------
     # Public Refresh

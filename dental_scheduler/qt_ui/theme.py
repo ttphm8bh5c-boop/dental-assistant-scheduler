@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
 from pathlib import Path
 import sys
 from typing import Optional
@@ -26,9 +27,21 @@ def app_resource_dir() -> Path:
 
 
 def app_data_dir() -> Path:
-    """Return writable data directory; macOS frozen .app stores state in Application Support."""
+    """Return writable data directory; Windows frozen builds store data in <install_dir>/data when writable."""
     if getattr(sys, "frozen", False) and sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "牙科助理智慧排班" / "data"
+    if getattr(sys, "frozen", False) and sys.platform.startswith("win"):
+        install_data = app_base_dir() / "data"
+        try:
+            install_data.mkdir(parents=True, exist_ok=True)
+            probe = install_data / ".write_test"
+            probe.write_text("", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+            return install_data
+        except OSError:
+            local_app_data = os.environ.get("LOCALAPPDATA")
+            base = Path(local_app_data) if local_app_data else (Path.home() / "AppData" / "Local")
+            return base / "DentalAssistantScheduler" / "data"
     return app_base_dir() / "data"
 
 
@@ -37,6 +50,21 @@ def app_export_dir() -> Path:
     if getattr(sys, "frozen", False) and sys.platform == "darwin":
         desktop = Path.home() / "Desktop"
         return desktop if desktop.exists() else Path.home()
+    if getattr(sys, "frozen", False) and sys.platform.startswith("win"):
+        candidates: list[Path] = []
+        qt_desktop = QtCore.QStandardPaths.writableLocation(
+            QtCore.QStandardPaths.StandardLocation.DesktopLocation
+        )
+        if qt_desktop:
+            candidates.append(Path(qt_desktop))
+        candidates.append(Path.home() / "Desktop")
+        for cand in candidates:
+            try:
+                if cand.exists():
+                    return cand
+            except OSError:
+                continue
+        return Path.home()
     return app_base_dir()
 
 
@@ -90,11 +118,89 @@ COLORS = {
 }
 
 DOCTOR_COLORS = {
-    "K": {"solid_bg": "#018B00", "solid_fg": "#FFFFFF", "bg": "#E6F5E6", "fg": "#0B5E0E", "accent": "#1B791B", "name": "K 醫師"},
-    "C": {"solid_bg": "#CE3178", "solid_fg": "#FFFFFF", "bg": "#FCE8F2", "fg": "#961C54", "accent": "#AD2462", "name": "C 醫師"},
-    "N": {"solid_bg": "#CD8500", "solid_fg": "#FFFFFF", "bg": "#FDF4E2", "fg": "#8A5600", "accent": "#A86B00", "name": "N 醫師"},
-    "L": {"solid_bg": "#EE7500", "solid_fg": "#FFFFFF", "bg": "#FFF1E3", "fg": "#A64D00", "accent": "#C96000", "name": "L 醫師"},
-    "P": {"solid_bg": "#8EE5EE", "solid_fg": "#0C4A56", "bg": "#E6F9FB", "fg": "#0B5B6B", "accent": "#0E8FA3", "name": "P 醫師"},
+    "K": {
+        "solid_bg": "#15803D",
+        "solid_fg": "#FFFFFF",
+        "bg": "#DCFCE7",
+        "fg": "#166534",
+        "accent": "#86EFAC",
+        "border": "#86EFAC",
+        "primary": "#15803D",
+        "name": "郭俊良",
+    },
+    "C": {
+        "solid_bg": "#DB2777",
+        "solid_fg": "#FFFFFF",
+        "bg": "#FCE7F3",
+        "fg": "#9D174D",
+        "accent": "#F9A8D4",
+        "border": "#F9A8D4",
+        "primary": "#DB2777",
+        "name": "張齡之",
+    },
+    "N": {
+        "solid_bg": "#EA580C",
+        "solid_fg": "#FFFFFF",
+        "bg": "#FFEDD5",
+        "fg": "#9A3412",
+        "accent": "#FDBA74",
+        "border": "#FDBA74",
+        "primary": "#EA580C",
+        "name": "鈕憶華",
+    },
+    "I": {
+        "solid_bg": "#7E22CE",
+        "solid_fg": "#FFFFFF",
+        "bg": "#F3E8FF",
+        "fg": "#6B21A8",
+        "accent": "#D8B4FE",
+        "border": "#D8B4FE",
+        "primary": "#7E22CE",
+        "name": "林依靜",
+    },
+    "P": {
+        "solid_bg": "#0284C7",
+        "solid_fg": "#FFFFFF",
+        "bg": "#E0F2FE",
+        "fg": "#075985",
+        "accent": "#7DD3FC",
+        "border": "#7DD3FC",
+        "primary": "#0284C7",
+        "name": "張沛縈",
+    },
+    "X": {
+        "solid_bg": "#0F766E",
+        "solid_fg": "#FFFFFF",
+        "bg": "#CCFBF1",
+        "fg": "#115E59",
+        "accent": "#5EEAD4",
+        "border": "#5EEAD4",
+        "primary": "#0F766E",
+        "name": "林宜萱",
+    },
+}
+
+LEAVE_CATEGORY_STYLES = {
+    "scheduled_off": {
+        "label": "排休",
+        "button_text": "排休日",
+        "bg": "#EDE9FE",
+        "fg": "#5B21B6",
+        "solid_bg": "#7C3AED",
+        "solid_fg": "#FFFFFF",
+        "border": "#A78BFA",
+        "credit": 0,
+    },
+    "annual_leave": {
+        "label": "特休",
+        "button_text": "特休日",
+        "bg": "#FEE2E2",
+        "fg": "#991B1B",
+        "solid_bg": "#DC2626",
+        "solid_fg": "#FFFFFF",
+        "border": "#F87171",
+        "credit": 2,
+    },
 }
 
 TIER_COLORS = {
@@ -133,8 +239,18 @@ def _darken_hex(rgb: tuple[int, int, int], factor: float = 0.65) -> str:
     return f"#{int(r * factor):02X}{int(g * factor):02X}{int(b * factor):02X}"
 
 
+def _normalize_theme_doctor_code(code: str) -> str:
+    c = (code or "").strip().upper()
+    if c.startswith("DR."):
+        c = c[3:].strip()
+    if c == "L":
+        return "I"
+    return c
+
+
 def get_doctor_style(code: str, color_hex: Optional[str] = None) -> dict[str, str]:
-    preset = DOCTOR_COLORS.get(code)
+    norm_code = _normalize_theme_doctor_code(code)
+    preset = DOCTOR_COLORS.get(norm_code)
     if preset and (not color_hex or color_hex.strip().upper() == preset["solid_bg"].upper()):
         return preset
     if color_hex and color_hex.strip():
@@ -142,15 +258,27 @@ def get_doctor_style(code: str, color_hex: Optional[str] = None) -> dict[str, st
         rgb = _hex_to_rgb(solid_bg)
         luminance = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255.0
         solid_fg = "#0C4A56" if luminance > 0.72 else "#FFFFFF"
+        border_col = _mix_with_white(rgb, 0.35)
         return {
             "solid_bg": solid_bg,
             "solid_fg": solid_fg,
             "bg": _mix_with_white(rgb, 0.12),
             "fg": _darken_hex(rgb, 0.62),
             "accent": solid_bg,
-            "name": preset["name"] if preset else code,
+            "border": border_col,
+            "primary": solid_bg,
+            "name": preset["name"] if preset else norm_code,
         }
-    return {"solid_bg": "#475569", "solid_fg": "#FFFFFF", "bg": "#E2E8F0", "fg": "#334155", "accent": "#475569", "name": code}
+    return {
+        "solid_bg": "#475569",
+        "solid_fg": "#FFFFFF",
+        "bg": "#E2E8F0",
+        "fg": "#334155",
+        "accent": "#475569",
+        "border": "#CBD5E1",
+        "primary": "#475569",
+        "name": norm_code or code,
+    }
 
 
 def format_weekday_zh(date_str: str) -> str:
@@ -203,9 +331,12 @@ def build_app_stylesheet(scale: float = 1.0) -> str:
     pt_small = max(7, round(8.5 * scale))
     pt_title = max(11, round(13.0 * min(scale, 1.12)))
     pt_section = max(9, round(10.5 * scale))
-    tab_pad_v_sel = max(5, round(7 * scale))
-    tab_pad_v_unsel = max(3, round(4 * scale))
-    tab_pad_h = max(8, round(10 * min(scale, 1.05)))
+    pt_tab_unsel = max(8, round(9.5 * min(scale, 1.10)))
+    pt_tab_sel = max(11, round(12.5 * min(scale, 1.12)))
+    tab_pad_v_unsel = max(4, round(5 * scale))
+    tab_pad_h_unsel = max(9, round(11 * min(scale, 1.05)))
+    tab_pad_v_sel = max(9, round(10 * scale))
+    tab_pad_h_sel = max(15, round(18 * min(scale, 1.08)))
 
     return f"""
     QWidget {{
@@ -253,28 +384,34 @@ def build_app_stylesheet(scale: float = 1.0) -> str:
         top: -1px;
     }}
     QTabBar::tab {{
-        background-color: #D1D5DB;
-        color: #4B5563;
-        border: 1px solid #9CA3AF;
+        background-color: #E2E8F0;
+        color: #475569;
+        border: 1px solid #94A3B8;
         border-bottom: none;
-        border-top-left-radius: 5px;
-        border-top-right-radius: 5px;
-        padding: {tab_pad_v_unsel}px {tab_pad_h}px;
-        margin-top: 6px;
-        margin-right: 3px;
-        font-weight: 700;
+        border-top-left-radius: 6px;
+        border-top-right-radius: 6px;
+        padding: {tab_pad_v_unsel}px {tab_pad_h_unsel}px;
+        margin-top: 10px;
+        margin-right: 4px;
+        font-size: {pt_tab_unsel}pt;
+        font-weight: 600;
     }}
     QTabBar::tab:selected {{
         background-color: #FFFFFF;
-        color: #0F172A;
-        border: 1px solid {COLORS["grid_line"]};
-        border-bottom: 1px solid #FFFFFF;
-        padding: {tab_pad_v_sel}px {tab_pad_h + 2}px;
+        color: {COLORS["primary"]};
+        border: 2px solid {COLORS["primary"]};
+        border-top: 4px solid {COLORS["primary"]};
+        border-bottom: 2px solid #FFFFFF;
+        border-top-left-radius: 8px;
+        border-top-right-radius: 8px;
+        padding: {tab_pad_v_sel}px {tab_pad_h_sel}px;
         margin-top: 0px;
+        font-size: {pt_tab_sel}pt;
+        font-weight: 800;
     }}
     QTabBar::tab:hover:!selected {{
-        background-color: #E5E7EB;
-        color: #1F2937;
+        background-color: #CBD5E1;
+        color: #0F172A;
     }}
     QPushButton {{
         background-color: {COLORS["surface"]};

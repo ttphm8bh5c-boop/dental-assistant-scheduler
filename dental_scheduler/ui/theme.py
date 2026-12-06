@@ -76,44 +76,87 @@ COLORS = {
 
 DOCTOR_COLORS = {
     "K": {
-        "solid_bg": "#018B00",
+        "solid_bg": "#15803D",
         "solid_fg": "#FFFFFF",
-        "bg": "#E6F5E6",
-        "fg": "#0B5E0E",
-        "accent": "#1B791B",
-        "name": "K 醫師",
+        "bg": "#DCFCE7",
+        "fg": "#166534",
+        "accent": "#86EFAC",
+        "border": "#86EFAC",
+        "primary": "#15803D",
+        "name": "郭俊良",
     },
     "C": {
-        "solid_bg": "#CE3178",
+        "solid_bg": "#DB2777",
         "solid_fg": "#FFFFFF",
-        "bg": "#FCE8F2",
-        "fg": "#961C54",
-        "accent": "#AD2462",
-        "name": "C 醫師",
+        "bg": "#FCE7F3",
+        "fg": "#9D174D",
+        "accent": "#F9A8D4",
+        "border": "#F9A8D4",
+        "primary": "#DB2777",
+        "name": "張齡之",
     },
     "N": {
-        "solid_bg": "#CD8500",
+        "solid_bg": "#EA580C",
         "solid_fg": "#FFFFFF",
-        "bg": "#FDF4E2",
-        "fg": "#8A5600",
-        "accent": "#A86B00",
-        "name": "N 醫師",
+        "bg": "#FFEDD5",
+        "fg": "#9A3412",
+        "accent": "#FDBA74",
+        "border": "#FDBA74",
+        "primary": "#EA580C",
+        "name": "鈕憶華",
     },
-    "L": {
-        "solid_bg": "#EE7500",
+    "I": {
+        "solid_bg": "#7E22CE",
         "solid_fg": "#FFFFFF",
-        "bg": "#FFF1E3",
-        "fg": "#A64D00",
-        "accent": "#C96000",
-        "name": "L 醫師",
+        "bg": "#F3E8FF",
+        "fg": "#6B21A8",
+        "accent": "#D8B4FE",
+        "border": "#D8B4FE",
+        "primary": "#7E22CE",
+        "name": "林依靜",
     },
     "P": {
-        "solid_bg": "#8EE5EE",
-        "solid_fg": "#0C4A56",
-        "bg": "#E6F9FB",
-        "fg": "#0B5B6B",
-        "accent": "#0E8FA3",
-        "name": "P 醫師",
+        "solid_bg": "#0284C7",
+        "solid_fg": "#FFFFFF",
+        "bg": "#E0F2FE",
+        "fg": "#075985",
+        "accent": "#7DD3FC",
+        "border": "#7DD3FC",
+        "primary": "#0284C7",
+        "name": "張沛縈",
+    },
+    "X": {
+        "solid_bg": "#0F766E",
+        "solid_fg": "#FFFFFF",
+        "bg": "#CCFBF1",
+        "fg": "#115E59",
+        "accent": "#5EEAD4",
+        "border": "#5EEAD4",
+        "primary": "#0F766E",
+        "name": "林宜萱",
+    },
+}
+
+LEAVE_CATEGORY_STYLES = {
+    "scheduled_off": {
+        "label": "排休",
+        "button_text": "排休日",
+        "bg": "#EDE9FE",
+        "fg": "#5B21B6",
+        "solid_bg": "#7C3AED",
+        "solid_fg": "#FFFFFF",
+        "border": "#A78BFA",
+        "credit": 0,
+    },
+    "annual_leave": {
+        "label": "特休",
+        "button_text": "特休日",
+        "bg": "#FEE2E2",
+        "fg": "#991B1B",
+        "solid_bg": "#DC2626",
+        "solid_fg": "#FFFFFF",
+        "border": "#F87171",
+        "credit": 2,
     },
 }
 
@@ -355,15 +398,22 @@ def get_scale_manager(widget: Optional[tk.Misc] = None) -> Optional[ResponsiveSc
 
 
 def get_doctor_style(code: str) -> dict[str, str]:
+    norm_code = (code or "").strip().upper()
+    if norm_code.startswith("DR."):
+        norm_code = norm_code[3:].strip()
+    if norm_code == "L":
+        norm_code = "I"
     return DOCTOR_COLORS.get(
-        code,
+        norm_code,
         {
             "solid_bg": "#475569",
             "solid_fg": "#FFFFFF",
             "bg": "#E2E8F0",
             "fg": "#334155",
             "accent": "#475569",
-            "name": code,
+            "border": "#CBD5E1",
+            "primary": "#475569",
+            "name": norm_code or code,
         },
     )
 

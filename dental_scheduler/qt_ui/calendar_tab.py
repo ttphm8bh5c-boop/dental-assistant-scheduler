@@ -1,9 +1,11 @@
-"""Tab 1 (Qt 6): Compact 6-Col Doctor Overlay Calendar + 3-Col Assistant Leave Calendar & Red Lock Switch."""
+"""Tab 1 (Qt 6): Unified 7-Column Sun-Sat Dual Calendar (Doctor Clinics + Assistant Leave)."""
 
 from __future__ import annotations
 
+import calendar
+import datetime as dt
+from pathlib import Path
 from typing import Callable, Optional
-import uuid
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -11,18 +13,45 @@ from dental_scheduler.models import (
     AppState,
     ClinicSession,
     DEFAULT_PERIOD_TIMES,
+    DOCTOR_ORDER,
+    PERIODS,
     PERIOD_LABELS,
-    Unavailability,
-    hhmm_to_min,
-    month_weeks_mon_sat,
+    assistant_cycle_off_progress,
+    clear_demo_leave_data,
+    compute_assistant_week_quota,
+    cycle_date_range,
+    cycle_index_for_date,
+    date_data_status,
+    default_cycle_index_for_state,
+    find_missing_weekly_offs,
+    format_clinic_staff_requirement,
+    format_doctor_display,
+    format_week_label,
+    is_assistant_cycle_locked,
+    is_assistant_week_no_off,
+    is_clinic_slot_allowed,
+    is_week_locked,
+    load_demo_leave_data,
+    set_assistant_annual_leave,
+    set_assistant_cycle_locked,
+    set_assistant_scheduled_off,
+    set_assistant_week_no_off,
+    set_week_locked,
+    short_holiday_label,
+    sync_national_holidays,
+    validate_schedule_inputs,
+    week_end_saturday,
+    week_key_for_date,
+    week_start_sunday,
+    weeks_in_cycle,
 )
 from dental_scheduler.solver import ScheduleResult
 from .dialogs import ClinicEditorDialog, DayClinicsDialog
 from .theme import (
-    clear_layout,
     COLORS,
-    LEAVE_SCOPE_STYLES,
+    LEAVE_CATEGORY_STYLES,
     ToggleSwitch,
+    clear_layout,
     format_short_date,
     get_doctor_style,
     popups_enabled,
@@ -30,23 +59,115 @@ from .theme import (
 )
 
 
-WEEKDAY_HEADERS = ["週一", "週二", "週三", "週四", "週五", "週六"]
+WEEKDAY_HEADERS = ["日", "一", "二", "三", "四", "五", "六"]
+PERIOD_ROW_LABELS = {"AM": "早班", "PM": "午班", "EVE": "晚班"}
 
 
-def _compact_periods_label(periods: set[str]) -> str:
-    if periods == {"AM", "PM", "EVE"}:
-        return "全天"
-    mapping = {"AM": "早", "PM": "午", "EVE": "晚"}
-    return "".join(mapping[p] for p in ("AM", "PM", "EVE") if p in periods)
+def _month_grid_sun_sat(year: int, month: int) -> list[list[str]]:
+    """Return 7-column Sun..Sat rows of ISO date strings covering (year, month) including cross-month dates."""
+    first_day = dt.date(year, month, 1)
+    last_day = dt.date(year, month, calendar.monthrange(year, month)[1])
+    cur = week_start_sunday(first_day)
+    end = week_end_saturday(last_day)
+    rows: list[list[str]] = []
+    while cur <= end:
+        rows.append([(cur + dt.timedelta(days=i)).isoformat() for i in range(7)])
+        cur += dt.timedelta(days=7)
+    return rows
+
+
+def _cycle_grid_sun_sat(cycle_idx: int) -> list[list[str]]:
+    """Return exact 4-week (4x7 = 28 days) Sun..Sat ISO date grid for 4-week cycle `cycle_idx`."""
+    c_start, _c_end = cycle_date_range(max(1, int(cycle_idx)))
+    return [[(c_start + dt.timedelta(days=w * 7 + d)).isoformat() for d in range(7)] for w in range(4)]
+
+
+class _FlowLayout(QtWidgets.QLayout):
+    """Responsive wrapping flow layout so doctor chips and toolbar pills wrap cleanly on narrow windows."""
+
+    def __init__(
+        self,
+        parent: Optional[QtWidgets.QWidget] = None,
+        margin: int = 0,
+        h_spacing: int = 3,
+        v_spacing: int = 2,
+    ):
+        super().__init__(parent)
+        self._items: list[QtWidgets.QLayoutItem] = []
+        self._h_space = h_spacing
+        self._v_space = v_spacing
+        self.setContentsMargins(margin, margin, margin, margin)
+
+    def addItem(self, item: QtWidgets.QLayoutItem) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> Optional[QtWidgets.QLayoutItem]:
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int) -> Optional[QtWidgets.QLayoutItem]:
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self) -> QtCore.Qt.Orientation:
+        return QtCore.Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QtCore.QRect(0, 0, width, 0), test_only=True)
+
+    def setGeometry(self, rect: QtCore.QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QtCore.QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QtCore.QSize:
+        size = QtCore.QSize(0, 0)
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        size += QtCore.QSize(m.left() + m.right(), m.top() + m.bottom())
+        return size
+
+    def _do_layout(self, rect: QtCore.QRect, test_only: bool) -> int:
+        m = self.contentsMargins()
+        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x = eff.x()
+        y = eff.y()
+        line_height = 0
+        for item in self._items:
+            sz = item.sizeHint()
+            next_x = x + sz.width() + self._h_space
+            if next_x - self._h_space > eff.right() and line_height > 0:
+                x = eff.x()
+                y += line_height + self._v_space
+                next_x = x + sz.width() + self._h_space
+                line_height = 0
+            if not test_only:
+                item.setGeometry(QtCore.QRect(QtCore.QPoint(x, y), sz))
+            x = next_x
+            line_height = max(line_height, sz.height())
+        return y + line_height - rect.y() + m.bottom()
 
 
 class _ClickableFrame(QtWidgets.QFrame):
-    clicked = QtCore.Signal()
+    clicked = QtCore.Signal(object)  # QtCore.Qt.KeyboardModifier
     double_clicked = QtCore.Signal()
 
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
         if event.button() == QtCore.Qt.MouseButton.LeftButton:
-            self.clicked.emit()
+            self.clicked.emit(event.modifiers())
+            event.accept()
+            return
         super().mousePressEvent(event)
 
     def mouseDoubleClickEvent(self, event: QtGui.QMouseEvent) -> None:
@@ -57,8 +178,31 @@ class _ClickableFrame(QtWidgets.QFrame):
         super().mouseDoubleClickEvent(event)
 
 
+class _DoctorChipButton(QtWidgets.QPushButton):
+    """Compact clickable paper-sheet doctor chip inside a date cell."""
+
+    def __init__(self, text: str, style: dict[str, str], tooltip: str = ""):
+        super().__init__(text)
+        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(tooltip)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Maximum, QtWidgets.QSizePolicy.Policy.Fixed)
+        self.setStyleSheet(
+            f"QPushButton {{ background:{style['bg']}; color:{style['fg']}; "
+            f"border:1px solid {style['border']}; border-radius:3px; "
+            "font-size:7.5pt; font-weight:700; padding:0px 4px; margin:0px; }}"
+            f"QPushButton:hover {{ background:{style['solid_bg']}; color:{style['solid_fg']}; "
+            f"border-color:{style['solid_bg']}; }}"
+        )
+
+
 class CalendarTab(QtWidgets.QWidget):
-    """Primary landing tab with zero-flicker in-place updates and 1px solid grid lines."""
+    """Unified 7-Column Sun-Sat Dual Calendar supporting Doctor Clinics & Assistant Leaves."""
+
+    selected_date_changed = QtCore.Signal(str)
+    jump_to_week_schedule_requested = QtCore.Signal(str)
+    jump_to_print_preview_requested = QtCore.Signal(str)
+    calendar_mode_changed = QtCore.Signal(str)
+    cycle_changed = QtCore.Signal(int)
 
     def __init__(
         self,
@@ -67,6 +211,8 @@ class CalendarTab(QtWidgets.QWidget):
         on_state_changed: Callable[[bool], None],
         on_solve_requested: Callable[[], None],
         on_leave_changed: Optional[Callable[[], None]] = None,
+        on_save_default_leave_template: Optional[Callable[[int], tuple[Path, int]]] = None,
+        on_apply_default_leave_template: Optional[Callable[[int], int]] = None,
     ):
         super().__init__()
         self.get_state = get_state
@@ -74,438 +220,998 @@ class CalendarTab(QtWidgets.QWidget):
         self.on_state_changed = on_state_changed
         self.on_solve_requested = on_solve_requested
         self.on_leave_changed = on_leave_changed
+        self.on_save_default_leave_template = on_save_default_leave_template
+        self.on_apply_default_leave_template = on_apply_default_leave_template
 
+        self._calendar_mode: str = "doctor"
         self._loaded_ym: tuple[int, int] = (0, 0)
-        self._selected_doc_date: str = ""
+        self._doc_grid_cycle: Optional[int] = None
+        self._leave_grid_cycle: Optional[int] = None
+        self._selected_date: str = ""
+        self._selected_dates: list[str] = []
+        self._active_cycle: int = 1
         self._selected_assistant_name: str = ""
+        self._leave_click_mode: str = "scheduled_off"
+        self._leave_override_reminder: str = ""
+        self._last_leave_action_message: str = ""
 
         self.doctor_filter_checks: dict[str, QtWidgets.QCheckBox] = {}
+        self._assistant_status_chips: dict[str, QtWidgets.QPushButton] = {}
         self._doctor_cells: dict[str, _ClickableFrame] = {}
-        self._doc_cell_info: dict[str, tuple[QtWidgets.QLabel, QtWidgets.QLabel, QtWidgets.QGridLayout]] = {}
+        self._doc_cell_widgets: dict[str, dict[str, object]] = {}
 
         self._leave_cells: dict[str, _ClickableFrame] = {}
-        self._leave_cell_labels: dict[str, tuple[QtWidgets.QLabel, QtWidgets.QLabel]] = {}
-        self._assistant_chips: dict[str, QtWidgets.QPushButton] = {}
+        self._leave_cell_widgets: dict[str, dict[str, QtWidgets.QLabel]] = {}
 
         self._build_ui()
 
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+    def get_calendar_mode(self) -> str:
+        return self._calendar_mode
+
+    def get_selected_date(self) -> str:
+        return self._selected_date
+
+    def get_selected_dates(self) -> list[str]:
+        return list(self._selected_dates)
+
+    def get_active_cycle(self) -> int:
+        return self._active_cycle
+
+    def get_leave_click_mode(self) -> str:
+        return self._leave_click_mode
+
+    def set_leave_click_mode(self, mode: str) -> None:
+        norm = "annual_leave" if str(mode).strip().lower() in ("annual", "annual_leave") else "scheduled_off"
+        self._leave_click_mode = norm
+        if hasattr(self, "leave_mode_banner"):
+            self._update_leave_mode_ui()
+        if self._leave_cells:
+            self._render_leave_calendar()
+
+    def set_calendar_mode(self, mode: str) -> None:
+        norm = "assistant" if str(mode).strip().lower() in ("assistant", "leave") else "doctor"
+        self._calendar_mode = norm
+        is_doc = norm == "doctor"
+        self.btn_mode_doctor.blockSignals(True)
+        self.btn_mode_assistant.blockSignals(True)
+        self.btn_mode_doctor.setChecked(is_doc)
+        self.btn_mode_assistant.setChecked(not is_doc)
+        self.btn_mode_doctor.blockSignals(False)
+        self.btn_mode_assistant.blockSignals(False)
+        self._update_mode_button_styles()
+        self.mode_stack.setCurrentIndex(0 if is_doc else 1)
+        if is_doc:
+            self._render_doctor_calendar()
+        else:
+            self._leave_click_mode = "scheduled_off"
+            self._leave_override_reminder = ""
+            self._update_leave_mode_ui()
+            self._render_leave_calendar()
+            self._render_weekly_summary_panel()
+        self.calendar_mode_changed.emit(norm)
+
+    def set_selected_date(self, date_str: str) -> None:
+        """Select a date (including cross-month dates), preserving active 4-week cycle and emitting signal."""
+        if not date_str:
+            return
+        try:
+            d_obj = dt.date.fromisoformat(str(date_str).strip())
+        except ValueError:
+            return
+        iso = d_obj.isoformat()
+        changed = iso != self._selected_date
+        self._selected_date = iso
+        if not self.chk_batch_select.isChecked() or cycle_index_for_date(d_obj) != self._active_cycle:
+            self._selected_dates = [iso]
+        elif iso not in self._selected_dates:
+            self._selected_dates = sorted(set(self._selected_dates) | {iso})
+        prev_cyc = self._active_cycle
+        self._active_cycle = cycle_index_for_date(d_obj)
+        cyc_changed = self._active_cycle != prev_cyc
+        need_doc_rebuild = self._doc_grid_cycle != self._active_cycle
+        need_leave_rebuild = self._leave_grid_cycle != self._active_cycle
+        if need_doc_rebuild:
+            self._rebuild_doctor_cycle_grid(self._active_cycle)
+        if need_leave_rebuild:
+            self._rebuild_leave_cycle_grid(self._active_cycle)
+        if need_doc_rebuild or need_leave_rebuild:
+            self._sync_leave_cycle_selector()
+        self._update_header_badges()
+        self._refresh_selected_highlights()
+        if self._calendar_mode == "doctor":
+            if need_doc_rebuild:
+                self._render_doctor_calendar()
+            else:
+                self._render_doc_side_panel()
+        else:
+            if need_leave_rebuild:
+                self._refresh_assistant_combo()
+            self._sync_week_lock_controls()
+            self._render_weekly_summary_panel()
+        if cyc_changed:
+            self.cycle_changed.emit(self._active_cycle)
+        if changed:
+            self.selected_date_changed.emit(iso)
+
+    def select_cycle(self, cycle_idx: int) -> None:
+        """Switch BOTH Doctor Calendar and Assistant Leave Calendar to ONLY the 4 weeks of `cycle_idx`."""
+        c_idx = max(1, int(cycle_idx))
+        c_start, _c_end = cycle_date_range(c_idx)
+        mon_iso = (c_start + dt.timedelta(days=1)).isoformat()
+        cyc_changed = c_idx != self._active_cycle
+        self._active_cycle = c_idx
+        self._selected_date = mon_iso
+        self._selected_dates = [mon_iso]
+        doc_rebuilt = self._doc_grid_cycle != c_idx
+        if doc_rebuilt:
+            self._rebuild_doctor_cycle_grid(c_idx)
+        if self._leave_grid_cycle != c_idx:
+            self._rebuild_leave_cycle_grid(c_idx)
+        self._sync_leave_cycle_selector()
+        self._update_header_badges()
+        if self._calendar_mode == "doctor" or doc_rebuilt:
+            self._render_doctor_calendar()
+        self._refresh_assistant_combo()
+        self._sync_week_lock_controls()
+        self._render_leave_calendar()
+        self._render_weekly_summary_panel()
+        if cyc_changed:
+            self.cycle_changed.emit(c_idx)
+        self.selected_date_changed.emit(mon_iso)
+
+    def select_assistant(self, name: str) -> None:
+        state = self.get_state()
+        if name in state.assistants:
+            self._selected_assistant_name = name
+            self._leave_click_mode = "scheduled_off"
+            self._leave_override_reminder = ""
+            self._update_leave_mode_ui()
+            self._refresh_assistant_combo()
+            self._sync_week_lock_controls()
+            self._render_leave_calendar()
+            self._render_weekly_summary_panel()
+
+    def set_doctor_filter(self, code: str, enabled: bool) -> None:
+        if code in self.doctor_filter_checks:
+            self.doctor_filter_checks[code].setChecked(enabled)
+
+    def toggle_leave_date(self, date_str: str) -> bool:
+        """Select `date_str` and toggle purple 排休 on it (backward-compatible helper)."""
+        self.set_selected_date(date_str)
+        self._selected_dates = [self._selected_date]
+        return self._apply_scheduled_off()
+
+    # ------------------------------------------------------------------
+    # UI Construction (Compact & Responsive for <= 1440px @ 120% Zoom)
+    # ------------------------------------------------------------------
     def _build_ui(self) -> None:
         outer = QtWidgets.QVBoxLayout(self)
-        outer.setContentsMargins(6, 6, 6, 6)
+        outer.setContentsMargins(4, 4, 4, 4)
+        outer.setSpacing(6)
 
-        self.splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
-        outer.addWidget(self.splitter)
+        # ---- Top Unified Mode Switcher Bar ----
+        mode_card = QtWidgets.QFrame()
+        mode_card.setObjectName("Card")
+        m_lay = QtWidgets.QHBoxLayout(mode_card)
+        m_lay.setContentsMargins(8, 5, 8, 5)
+        m_lay.setSpacing(6)
 
-        # ---- TOP CARD: Compact Doctor Calendar + Day Detail ----
-        top_card = QtWidgets.QFrame()
-        top_card.setObjectName("Card")
-        top_lay = QtWidgets.QVBoxLayout(top_card)
-        top_lay.setContentsMargins(0, 0, 0, 0)
-        top_lay.setSpacing(0)
+        self.btn_mode_doctor = QtWidgets.QPushButton("🩺 醫師診次月曆")
+        self.btn_mode_doctor.setCheckable(True)
+        self.btn_mode_doctor.setChecked(True)
+        self.btn_mode_doctor.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_mode_doctor.clicked.connect(lambda: self.set_calendar_mode("doctor"))
+        m_lay.addWidget(self.btn_mode_doctor)
 
-        hdr = QtWidgets.QFrame()
-        hdr.setObjectName("StatusStrip")
-        h_lay = QtWidgets.QHBoxLayout(hdr)
-        h_lay.setContentsMargins(10, 5, 10, 5)
-        h_lay.setSpacing(6)
+        self.btn_mode_assistant = QtWidgets.QPushButton("🗓️ 助理排假月曆")
+        self.btn_mode_assistant.setCheckable(True)
+        self.btn_mode_assistant.setChecked(False)
+        self.btn_mode_assistant.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_mode_assistant.clicked.connect(lambda: self.set_calendar_mode("assistant"))
+        m_lay.addWidget(self.btn_mode_assistant)
 
-        t_lbl = QtWidgets.QLabel("🩺 醫師班表月曆：")
-        t_lbl.setObjectName("SectionTitle")
-        h_lay.addWidget(t_lbl)
+        self.cycle_badge = QtWidgets.QLabel("")
+        self.cycle_badge.setMinimumWidth(0)
+        self.cycle_badge.setStyleSheet(
+            f"background:{COLORS['primary_soft']}; color:{COLORS['primary']}; "
+            "font-weight:700; padding:3px 8px; border-radius:4px;"
+        )
+        m_lay.addWidget(self.cycle_badge)
 
-        self.doc_filter_lay = QtWidgets.QHBoxLayout()
-        self.doc_filter_lay.setSpacing(4)
-        h_lay.addLayout(self.doc_filter_lay)
+        self.selected_date_badge = QtWidgets.QLabel("")
+        self.selected_date_badge.setMinimumWidth(0)
+        self.selected_date_badge.setStyleSheet(
+            "background:#F1F5F9; color:#334155; font-weight:700; padding:3px 8px; border-radius:4px;"
+        )
+        m_lay.addWidget(self.selected_date_badge)
 
-        hint_lbl = QtWidgets.QLabel("（點選看明細／雙擊編輯）")
-        hint_lbl.setObjectName("MutedText")
-        h_lay.addWidget(hint_lbl)
-        h_lay.addStretch()
+        self.trial_demo_badge = QtWidgets.QLabel("試排資料")
+        self.trial_demo_badge.setStyleSheet(
+            f"background:{COLORS['warning_soft']}; color:#92400E; border:1px solid {COLORS['warning_border']}; "
+            "font-weight:700; padding:2px 7px; border-radius:4px;"
+        )
+        self.trial_demo_badge.setVisible(False)
+        m_lay.addWidget(self.trial_demo_badge)
+
+        m_lay.addStretch(1)
+
+        self.optimize_btn = QtWidgets.QPushButton("⚡ 啟動排班")
+        self.optimize_btn.setObjectName("SuccessBtn")
+        self.optimize_btn.clicked.connect(self.on_solve_requested)
+        m_lay.addWidget(self.optimize_btn)
+
+        outer.addWidget(mode_card)
+
+        # ---- Stacked Dual Calendar Pages ----
+        self.mode_stack = QtWidgets.QStackedWidget()
+        self.mode_stack.addWidget(self._build_doctor_page())
+        self.mode_stack.addWidget(self._build_assistant_page())
+        outer.addWidget(self.mode_stack, 1)
+
+        self._update_mode_button_styles()
+
+    def _update_mode_button_styles(self) -> None:
+        active_css = (
+            f"QPushButton {{ background:{COLORS['primary']}; color:#FFFFFF; "
+            f"border:1px solid {COLORS['primary']}; font-weight:700; padding:5px 12px; border-radius:4px; }}"
+        )
+        inactive_css = (
+            f"QPushButton {{ background:{COLORS['surface_alt']}; color:{COLORS['text']}; "
+            f"border:1px solid {COLORS['border']}; font-weight:700; padding:5px 12px; border-radius:4px; }}"
+            f"QPushButton:hover {{ background:{COLORS['primary_soft']}; border-color:{COLORS['primary']}; }}"
+        )
+        self.btn_mode_doctor.setStyleSheet(active_css if self._calendar_mode == "doctor" else inactive_css)
+        self.btn_mode_assistant.setStyleSheet(active_css if self._calendar_mode == "assistant" else inactive_css)
+
+    # ------------------------------------------------------------------
+    # Page 0: Doctor Clinics 7-Col Calendar
+    # ------------------------------------------------------------------
+    def _build_doctor_page(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        p_lay = QtWidgets.QVBoxLayout(page)
+        p_lay.setContentsMargins(0, 0, 0, 0)
+        p_lay.setSpacing(6)
+
+        # Compact filter + actions bar (wrapped flow layout)
+        bar = QtWidgets.QFrame()
+        bar.setObjectName("Card")
+        bar_lay = QtWidgets.QVBoxLayout(bar)
+        bar_lay.setContentsMargins(8, 5, 8, 5)
+        bar_lay.setSpacing(4)
+
+        row1 = QtWidgets.QHBoxLayout()
+        row1.setSpacing(6)
+
+        self.btn_doc_prev_cycle = QtWidgets.QPushButton("◀")
+        self.btn_doc_prev_cycle.setFixedWidth(26)
+        self.btn_doc_prev_cycle.setToolTip("切換上一四週週期")
+        self.btn_doc_prev_cycle.clicked.connect(lambda: self.select_cycle(max(1, self._active_cycle - 1)))
+        row1.addWidget(self.btn_doc_prev_cycle)
+
+        self.doc_cycle_cb = QtWidgets.QComboBox()
+        self.doc_cycle_cb.setMinimumWidth(148)
+        self.doc_cycle_cb.setToolTip("僅顯示所選四週週期（共 4 週 28 天，含 24 個排診日）")
+        self.doc_cycle_cb.currentIndexChanged.connect(self._on_doc_cycle_combo_changed)
+        row1.addWidget(self.doc_cycle_cb)
+
+        self.btn_doc_next_cycle = QtWidgets.QPushButton("▶")
+        self.btn_doc_next_cycle.setFixedWidth(26)
+        self.btn_doc_next_cycle.setToolTip("切換下一四週週期")
+        self.btn_doc_next_cycle.clicked.connect(lambda: self.select_cycle(self._active_cycle + 1))
+        row1.addWidget(self.btn_doc_next_cycle)
+
+        lbl = QtWidgets.QLabel("醫師篩選：")
+        lbl.setStyleSheet("font-weight:700;")
+        row1.addWidget(lbl)
+
+        self.doc_filter_w = QtWidgets.QWidget()
+        self.doc_filter_lay = _FlowLayout(self.doc_filter_w, margin=0, h_spacing=4, v_spacing=3)
+        row1.addWidget(self.doc_filter_w, 1)
 
         btn_all = QtWidgets.QPushButton("全選")
         btn_all.clicked.connect(lambda: self._set_all_doctors(True))
         btn_none = QtWidgets.QPushButton("取消全選")
         btn_none.clicked.connect(lambda: self._set_all_doctors(False))
-        btn_add = QtWidgets.QPushButton("➕ 新增門診（加診）")
+        btn_add = QtWidgets.QPushButton("➕ 新增門診")
         btn_add.setObjectName("PrimaryBtn")
         btn_add.clicked.connect(self._open_add_clinic_dialog)
-        h_lay.addWidget(btn_all)
-        h_lay.addWidget(btn_none)
-        h_lay.addWidget(btn_add)
-        top_lay.addWidget(hdr)
+        row1.addWidget(btn_all)
+        row1.addWidget(btn_none)
+        row1.addWidget(btn_add)
+        bar_lay.addLayout(row1)
 
-        top_body = QtWidgets.QWidget()
-        tb_lay = QtWidgets.QHBoxLayout(top_body)
-        tb_lay.setContentsMargins(8, 6, 8, 6)
-        tb_lay.setSpacing(10)
+        self.doc_counts_w = QtWidgets.QWidget()
+        self.doc_counts_lay = _FlowLayout(self.doc_counts_w, margin=0, h_spacing=5, v_spacing=3)
+        bar_lay.addWidget(self.doc_counts_w)
+        p_lay.addWidget(bar)
 
-        # Left bounded calendar container
+        # Horizontal Splitter: Left 7-Col Grid + Right Day Detail Panel
+        splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+
+        self.doc_cal_scroll = QtWidgets.QScrollArea()
+        self.doc_cal_scroll.setWidgetResizable(True)
+        self.doc_cal_scroll.setMinimumWidth(0)
+        self.doc_cal_scroll.setStyleSheet(
+            f"QScrollArea {{ background:{COLORS['surface']}; border:1px solid {COLORS['border']}; border-radius:4px; }}"
+        )
         self.doc_grid_frame = QtWidgets.QFrame()
         self.doc_grid_frame.setStyleSheet(f"QFrame {{ background-color: {COLORS['grid_line']}; border: none; }}")
         self.doc_grid = QtWidgets.QGridLayout(self.doc_grid_frame)
         self.doc_grid.setContentsMargins(1, 1, 1, 1)
         self.doc_grid.setSpacing(1)
-        tb_lay.addWidget(self.doc_grid_frame, 0, QtCore.Qt.AlignmentFlag.AlignTop | QtCore.Qt.AlignmentFlag.AlignLeft)
+        self.doc_cal_scroll.setWidget(self.doc_grid_frame)
+        splitter.addWidget(self.doc_cal_scroll)
 
-        # Right side: monthly counts + Day Detail with blank spacer between periods
-        right_top = QtWidgets.QWidget()
-        rt_lay = QtWidgets.QVBoxLayout(right_top)
-        rt_lay.setContentsMargins(0, 0, 0, 0)
+        # Right side detail panel
+        right_card = QtWidgets.QFrame()
+        right_card.setObjectName("Card")
+        right_card.setMinimumWidth(230)
+        rt_lay = QtWidgets.QVBoxLayout(right_card)
+        rt_lay.setContentsMargins(8, 8, 8, 8)
         rt_lay.setSpacing(6)
 
-        self.summary_bar = QtWidgets.QFrame()
-        self.summary_bar.setObjectName("SubCard")
-        self.summary_lay = QtWidgets.QHBoxLayout(self.summary_bar)
-        self.summary_lay.setContentsMargins(8, 4, 8, 4)
-        self.summary_lay.setSpacing(5)
-        rt_lay.addWidget(self.summary_bar)
-
-        detail_hdr = QtWidgets.QHBoxLayout()
-        self.day_detail_title = QtWidgets.QLabel("📅 門診明細")
+        dhdr = QtWidgets.QHBoxLayout()
+        self.day_detail_title = QtWidgets.QLabel("📅 當日門診明細")
         self.day_detail_title.setObjectName("SectionTitle")
-        detail_hdr.addWidget(self.day_detail_title)
-        detail_hdr.addStretch()
-        edit_day_btn = QtWidgets.QPushButton("✏️ 編輯／加診")
-        edit_day_btn.clicked.connect(lambda: self._open_day_dialog(self._selected_doc_date))
-        detail_hdr.addWidget(edit_day_btn)
-        rt_lay.addLayout(detail_hdr)
+        self.day_detail_title.setMinimumWidth(0)
+        dhdr.addWidget(self.day_detail_title, 1)
+
+        self.btn_edit_day = QtWidgets.QPushButton("✏️ 編輯當日")
+        self.btn_edit_day.setObjectName("PrimaryBtn")
+        self.btn_edit_day.clicked.connect(lambda: self._open_day_dialog(self._selected_date))
+        dhdr.addWidget(self.btn_edit_day)
+        rt_lay.addLayout(dhdr)
+
+        self.day_status_hint = QtWidgets.QLabel("")
+        self.day_status_hint.setWordWrap(True)
+        self.day_status_hint.setMinimumWidth(0)
+        rt_lay.addWidget(self.day_status_hint)
 
         self.detail_scroll = QtWidgets.QScrollArea()
         self.detail_scroll.setWidgetResizable(True)
-        self.detail_scroll.setStyleSheet(f"QScrollArea {{ background:{COLORS['surface_alt']}; border:1px solid {COLORS['border']}; border-radius:4px; }}")
+        self.detail_scroll.setMinimumWidth(0)
+        self.detail_scroll.setStyleSheet(
+            f"QScrollArea {{ background:{COLORS['surface_alt']}; border:1px solid {COLORS['border']}; border-radius:4px; }}"
+        )
         self.detail_inner = QtWidgets.QWidget()
         self.detail_inner.setStyleSheet(f"background:{COLORS['surface_alt']};")
         self.detail_lay = QtWidgets.QVBoxLayout(self.detail_inner)
         self.detail_lay.setContentsMargins(6, 6, 6, 6)
-        self.detail_lay.setSpacing(3)
+        self.detail_lay.setSpacing(5)
         self.detail_lay.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
         self.detail_scroll.setWidget(self.detail_inner)
         rt_lay.addWidget(self.detail_scroll, 1)
 
-        tb_lay.addWidget(right_top, 1)
-        top_lay.addWidget(top_body, 1)
-        self.splitter.addWidget(top_card)
+        # Quick jump buttons from Doctor view too
+        doc_jump_row = QtWidgets.QHBoxLayout()
+        doc_jump_row.setSpacing(4)
+        btn_doc_sched = QtWidgets.QPushButton("📋 該週班表")
+        btn_doc_sched.clicked.connect(self._emit_jump_schedule)
+        btn_doc_print = QtWidgets.QPushButton("🖨️ 列印預覽")
+        btn_doc_print.clicked.connect(self._emit_jump_print)
+        doc_jump_row.addWidget(btn_doc_sched)
+        doc_jump_row.addWidget(btn_doc_print)
+        rt_lay.addLayout(doc_jump_row)
 
-        # ---- BOTTOM CARD: 3-Column Assistant Leave Controls + Mini Calendar + Leave List ----
-        bot_card = QtWidgets.QFrame()
-        bot_card.setObjectName("Card")
-        bot_lay = QtWidgets.QHBoxLayout(bot_card)
-        bot_lay.setContentsMargins(8, 6, 8, 6)
-        bot_lay.setSpacing(10)
+        splitter.addWidget(right_card)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([860, 290])
+        p_lay.addWidget(splitter, 1)
 
-        # Col 1: Controls
-        left_scroll = QtWidgets.QScrollArea()
-        left_scroll.setWidgetResizable(True)
-        left_scroll.setFixedWidth(365)
-        left_w = QtWidgets.QWidget()
-        l_lay = QtWidgets.QVBoxLayout(left_w)
-        l_lay.setContentsMargins(0, 0, 4, 0)
-        l_lay.setSpacing(6)
-        l_lay.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
-        left_scroll.setWidget(left_w)
+        return page
 
-        sel_row = QtWidgets.QHBoxLayout()
-        lbl_a = QtWidgets.QLabel("🗓️ 助理：")
-        lbl_a.setObjectName("SectionTitle")
-        sel_row.addWidget(lbl_a)
-        self.assistant_cb = QtWidgets.QComboBox()
-        self.assistant_cb.setMinimumWidth(118)
-        self.assistant_cb.currentIndexChanged.connect(self._on_assistant_selected)
-        sel_row.addWidget(self.assistant_cb, 1)
+    # ------------------------------------------------------------------
+    # Page 1: Assistant Leave 7-Col Calendar
+    # ------------------------------------------------------------------
+    def _build_assistant_page(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        p_lay = QtWidgets.QVBoxLayout(page)
+        p_lay.setContentsMargins(0, 0, 0, 0)
+        p_lay.setSpacing(6)
 
-        self.lock_switch = ToggleSwitch(initial=False, on_text="已鎖定 🔒", off_text="未鎖定 🔓", on_color=COLORS["danger"])
-        self.lock_switch.toggled.connect(self._on_lock_switch_toggled)
-        sel_row.addWidget(self.lock_switch)
-        l_lay.addLayout(sel_row)
+        # Compact 2-row Top Control Bar (keeps minimumSizeHint well below 1440 at 120% zoom)
+        ctrl_card = QtWidgets.QFrame()
+        ctrl_card.setObjectName("Card")
+        c_outer = QtWidgets.QVBoxLayout(ctrl_card)
+        c_outer.setContentsMargins(8, 6, 8, 6)
+        c_outer.setSpacing(5)
 
-        prog_box = QtWidgets.QFrame()
-        prog_box.setObjectName("SubCard")
-        p_lay = QtWidgets.QVBoxLayout(prog_box)
-        p_lay.setContentsMargins(8, 6, 8, 6)
-        p_lay.setSpacing(4)
+        # Row 1: Assistant selector + 4-week Cycle switcher + Purple 排休日 + Red 特休日 + Clear + Batch select
+        r1 = QtWidgets.QHBoxLayout()
+        r1.setSpacing(6)
 
-        ptop = QtWidgets.QHBoxLayout()
-        self.lock_progress_lbl = QtWidgets.QLabel("休假已鎖定：0 / 11 位")
-        self.lock_progress_lbl.setStyleSheet("font-weight:700;")
-        ptop.addWidget(self.lock_progress_lbl)
-        ptop.addStretch()
-        btn_unall = QtWidgets.QPushButton("全部解鎖")
-        btn_unall.clicked.connect(lambda: self._set_all_locks(False))
-        btn_lkall = QtWidgets.QPushButton("全部鎖定")
-        btn_lkall.clicked.connect(lambda: self._set_all_locks(True))
-        ptop.addWidget(btn_unall)
-        ptop.addWidget(btn_lkall)
-        p_lay.addLayout(ptop)
+        lbl_a = QtWidgets.QLabel("助理：")
+        lbl_a.setStyleSheet("font-weight:700;")
+        r1.addWidget(lbl_a)
 
-        self.chips_grid_w = QtWidgets.QWidget()
-        self.chips_grid = QtWidgets.QGridLayout(self.chips_grid_w)
-        self.chips_grid.setContentsMargins(0, 2, 0, 2)
-        self.chips_grid.setSpacing(3)
-        p_lay.addWidget(self.chips_grid_w)
+        self.assistant_combo = QtWidgets.QComboBox()
+        self.assistant_combo.setMinimumWidth(118)
+        self.assistant_combo.currentIndexChanged.connect(self._on_assistant_combo_changed)
+        self.assistant_cb = self.assistant_combo  # Backward-compatible alias
+        r1.addWidget(self.assistant_combo)
 
-        legend = QtWidgets.QLabel("未鎖=灰｜鎖定無休=綠｜鎖定有假=紅")
-        legend.setObjectName("MutedText")
-        p_lay.addWidget(legend)
+        self.btn_prev_cycle = QtWidgets.QPushButton("◀")
+        self.btn_prev_cycle.setFixedWidth(26)
+        self.btn_prev_cycle.setToolTip("切換上一四週週期")
+        self.btn_prev_cycle.clicked.connect(lambda: self.select_cycle(max(1, self._active_cycle - 1)))
+        r1.addWidget(self.btn_prev_cycle)
 
-        self.optimize_btn = QtWidgets.QPushButton("🚀 一鍵啟動排班優化（可隨時試排）")
-        self.optimize_btn.setObjectName("PrimaryBtn")
-        self.optimize_btn.setMinimumHeight(30)
-        self.optimize_btn.clicked.connect(self.on_solve_requested)
-        p_lay.addWidget(self.optimize_btn)
-        l_lay.addWidget(prog_box)
+        self.leave_cycle_cb = QtWidgets.QComboBox()
+        self.leave_cycle_cb.setMinimumWidth(148)
+        self.leave_cycle_cb.setToolTip("僅顯示所選四週週期（共 4 週 28 天）")
+        self.leave_cycle_cb.currentIndexChanged.connect(self._on_leave_cycle_combo_changed)
+        r1.addWidget(self.leave_cycle_cb)
 
-        # Scope radios (NO test preset buttons)
-        scope_row = QtWidgets.QHBoxLayout()
-        scope_row.addWidget(QtWidgets.QLabel("時段："))
-        self.scope_group = QtWidgets.QButtonGroup(self)
-        self.scope_radios: dict[str, QtWidgets.QRadioButton] = {}
-        for val, lbl in [("ALL_DAY", "全天"), ("AM", "早"), ("PM", "午"), ("EVE", "晚"), ("CUSTOM", "自訂")]:
-            rb = QtWidgets.QRadioButton(lbl)
-            if val == "ALL_DAY":
-                rb.setChecked(True)
-            rb.toggled.connect(self._on_scope_changed)
-            self.scope_group.addButton(rb)
-            self.scope_radios[val] = rb
-            scope_row.addWidget(rb)
-        scope_row.addStretch()
-        l_lay.addLayout(scope_row)
+        self.btn_next_cycle = QtWidgets.QPushButton("▶")
+        self.btn_next_cycle.setFixedWidth(26)
+        self.btn_next_cycle.setToolTip("切換下一四週週期")
+        self.btn_next_cycle.clicked.connect(lambda: self.select_cycle(self._active_cycle + 1))
+        r1.addWidget(self.btn_next_cycle)
 
-        self.custom_time_w = QtWidgets.QWidget()
-        ct_lay = QtWidgets.QHBoxLayout(self.custom_time_w)
-        ct_lay.setContentsMargins(0, 0, 0, 0)
-        ct_lay.addWidget(QtWidgets.QLabel("自訂時間："))
-        self.custom_start_edit = QtWidgets.QLineEdit("14:00")
-        self.custom_start_edit.setFixedWidth(64)
-        self.custom_end_edit = QtWidgets.QLineEdit("18:00")
-        self.custom_end_edit.setFixedWidth(64)
-        ct_lay.addWidget(self.custom_start_edit)
-        ct_lay.addWidget(QtWidgets.QLabel("–"))
-        ct_lay.addWidget(self.custom_end_edit)
-        ct_lay.addStretch()
-        self.custom_time_w.setVisible(False)
-        l_lay.addWidget(self.custom_time_w)
-        bot_lay.addWidget(left_scroll)
-
-        # Col 2: Compact Mini Leave Calendar with 1px solid grid lines
-        center_w = QtWidgets.QWidget()
-        c_lay = QtWidgets.QVBoxLayout(center_w)
-        c_lay.setContentsMargins(0, 0, 0, 0)
-        c_lay.setSpacing(4)
-        c_lay.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
-
-        self.leave_cal_title = QtWidgets.QLabel("📅 預約休假月曆（點選切換）")
-        self.leave_cal_title.setObjectName("SectionTitle")
-        c_lay.addWidget(self.leave_cal_title)
-
-        self.locked_banner = QtWidgets.QLabel("🔒 已鎖定，切回解鎖才可修改此助理的休假日期")
-        self.locked_banner.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        self.locked_banner.setStyleSheet(
-            f"background:{COLORS['locked_bg']}; color:#C2410C; border:1px solid {COLORS['locked_border']}; "
-            "font-weight:700; padding:3px 6px; border-radius:3px;"
+        st_off = LEAVE_CATEGORY_STYLES["scheduled_off"]
+        self.btn_scheduled_off = QtWidgets.QPushButton("✓ 排休日")
+        self.btn_scheduled_off.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_scheduled_off.setToolTip("預設點選模式：滑鼠移到空白格子點擊即自動填入紫色排休，再點一次取消")
+        self.btn_scheduled_off.setStyleSheet(
+            f"QPushButton {{ background:{st_off['solid_bg']}; color:{st_off['solid_fg']}; "
+            f"border:2px solid #0F172A; font-weight:700; padding:4px 12px; border-radius:4px; }}"
+            "QPushButton:hover { background:#6D28D9; }"
         )
-        self.locked_banner.setVisible(False)
-        c_lay.addWidget(self.locked_banner)
+        self.btn_scheduled_off.clicked.connect(self._on_scheduled_off_btn_clicked)
+        r1.addWidget(self.btn_scheduled_off)
 
+        st_ann = LEAVE_CATEGORY_STYLES["annual_leave"]
+        self.btn_annual_leave = QtWidgets.QPushButton("特休日")
+        self.btn_annual_leave.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_annual_leave.setToolTip("切換「選擇本月特休日期」模式：接著點擊日期即設為紅色特休（每日折抵 2 診，特休優先於排休）")
+        self.btn_annual_leave.setStyleSheet(
+            f"QPushButton {{ background:{st_ann['bg']}; color:#B91C1C; "
+            f"border:1px solid {st_ann['border']}; font-weight:700; padding:4px 12px; border-radius:4px; }}"
+            f"QPushButton:hover {{ background:{st_ann['solid_bg']}; color:#FFFFFF; }}"
+        )
+        self.btn_annual_leave.clicked.connect(self._on_annual_leave_btn_clicked)
+        r1.addWidget(self.btn_annual_leave)
+
+        self.btn_clear_leave = QtWidgets.QPushButton("清除假別")
+        self.btn_clear_leave.setToolTip("清除所選日期的排休與特休")
+        self.btn_clear_leave.clicked.connect(self._clear_selected_dates_leave)
+        r1.addWidget(self.btn_clear_leave)
+
+        self.chk_batch_select = QtWidgets.QCheckBox("批次選取（多選特休）")
+        self.chk_batch_select.setToolTip("勾選後可連續點選多個日期（亦可按住 Ctrl 點選），再一次套用特休")
+        self.chk_batch_select.toggled.connect(self._on_batch_mode_toggled)
+        r1.addWidget(self.chk_batch_select)
+
+        self.batch_count_lbl = QtWidgets.QLabel("")
+        self.batch_count_lbl.setStyleSheet(f"color:{COLORS['primary']}; font-weight:700;")
+        r1.addWidget(self.batch_count_lbl)
+
+        r1.addStretch(1)
+        c_outer.addLayout(r1)
+
+        # Assistant Cycle Lock Status Strip (Gray = completed & locked, Black = incomplete/unlocked)
+        chip_row = QtWidgets.QHBoxLayout()
+        chip_row.setContentsMargins(0, 0, 0, 0)
+        chip_row.setSpacing(6)
+        chip_lbl = QtWidgets.QLabel("選假進度（黑字待選／灰字已鎖）：")
+        chip_lbl.setStyleSheet("font-size:8.2pt; font-weight:700; color:#475569;")
+        chip_row.addWidget(chip_lbl, 0, QtCore.Qt.AlignmentFlag.AlignTop)
+        self.assistant_chip_host = QtWidgets.QWidget()
+        self.assistant_chip_lay = _FlowLayout(self.assistant_chip_host, margin=0, h_spacing=4, v_spacing=3)
+        chip_row.addWidget(self.assistant_chip_host, 1)
+        c_outer.addLayout(chip_row)
+
+        # Row 2: 4-Week Cycle Lock (Leader) + Jump Schedule / Print Preview + Demo Leave actions
+        r2 = QtWidgets.QHBoxLayout()
+        r2.setSpacing(6)
+
+        self.btn_lock_week = QtWidgets.QPushButton("🔒 鎖定本週期排休（0/4）")
+        self.btn_lock_week.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_lock_week.setToolTip("須先選滿本週期（四週）4 個排休，方可鎖定該助理本週期排休")
+        self.btn_lock_week.clicked.connect(self._toggle_selected_week_lock)
+        r2.addWidget(self.btn_lock_week)
+
+        self.lock_switch = ToggleSwitch(
+            initial=False,
+            on_text="本週期已鎖 🔒",
+            off_text="本週期未鎖 🔓",
+            on_color=COLORS["danger"],
+        )
+        self.lock_switch.toggled.connect(self._on_lock_switch_toggled)
+        r2.addWidget(self.lock_switch)
+
+        self.cycle_lock_progress_lbl = QtWidgets.QLabel("")
+        self.cycle_lock_progress_lbl.setStyleSheet("font-size:8.2pt; font-weight:700; color:#475569;")
+        r2.addWidget(self.cycle_lock_progress_lbl)
+
+        self.btn_jump_schedule = QtWidgets.QPushButton("前往該週班表")
+        self.btn_jump_schedule.setObjectName("PrimaryBtn")
+        self.btn_jump_schedule.clicked.connect(self._emit_jump_schedule)
+        r2.addWidget(self.btn_jump_schedule)
+
+        self.btn_jump_print = QtWidgets.QPushButton("前往列印預覽")
+        self.btn_jump_print.clicked.connect(self._emit_jump_print)
+        r2.addWidget(self.btn_jump_print)
+
+        r2.addStretch(1)
+
+        self.btn_load_demo_leave = QtWidgets.QPushButton("載入示範排假（Aria/Mia）")
+        self.btn_load_demo_leave.clicked.connect(self._on_load_demo_leave)
+        r2.addWidget(self.btn_load_demo_leave)
+
+        self.btn_clear_demo_leave = QtWidgets.QPushButton("清除示範資料")
+        self.btn_clear_demo_leave.setStyleSheet(f"color:{COLORS['danger']};")
+        self.btn_clear_demo_leave.clicked.connect(self._on_clear_demo_leave)
+        r2.addWidget(self.btn_clear_demo_leave)
+
+        c_outer.addLayout(r2)
+        p_lay.addWidget(ctrl_card)
+
+        self.leave_mode_banner = QtWidgets.QLabel("")
+        self.leave_mode_banner.setWordWrap(True)
+        self.leave_mode_banner.setMinimumWidth(0)
+        p_lay.addWidget(self.leave_mode_banner)
+
+        self.leave_reminder_banner = QtWidgets.QLabel("")
+        self.leave_reminder_banner.setWordWrap(True)
+        self.leave_reminder_banner.setMinimumWidth(0)
+        self.leave_reminder_banner.setVisible(False)
+        p_lay.addWidget(self.leave_reminder_banner)
+
+        self._update_leave_mode_ui()
+
+        # Main Horizontal Splitter: Left 7-Col Leave Grid + Right Live Weekly Summary Panel
+        splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+
+        self.leave_cal_scroll = QtWidgets.QScrollArea()
+        self.leave_cal_scroll.setWidgetResizable(True)
+        self.leave_cal_scroll.setMinimumWidth(0)
+        self.leave_cal_scroll.setStyleSheet(
+            f"QScrollArea {{ background:{COLORS['surface']}; border:1px solid {COLORS['border']}; border-radius:4px; }}"
+        )
         self.leave_grid_frame = QtWidgets.QFrame()
         self.leave_grid_frame.setStyleSheet(f"QFrame {{ background-color: {COLORS['grid_line']}; border: none; }}")
         self.leave_grid = QtWidgets.QGridLayout(self.leave_grid_frame)
         self.leave_grid.setContentsMargins(1, 1, 1, 1)
         self.leave_grid.setSpacing(1)
-        c_lay.addWidget(self.leave_grid_frame, 0, QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignTop)
-        bot_lay.addWidget(center_w)
+        self.leave_cal_scroll.setWidget(self.leave_grid_frame)
+        splitter.addWidget(self.leave_cal_scroll)
 
-        # Col 3: Leave List Table
-        right_bot = QtWidgets.QWidget()
-        rb_lay = QtWidgets.QVBoxLayout(right_bot)
-        rb_lay.setContentsMargins(0, 0, 0, 0)
-        rb_lay.setSpacing(4)
+        # Right: Live Weekly Summary + Missing Weekly Offs + Validation Warnings
+        summary_scroll = QtWidgets.QScrollArea()
+        summary_scroll.setWidgetResizable(True)
+        summary_scroll.setMinimumWidth(250)
+        summary_scroll.setStyleSheet(
+            f"QScrollArea {{ background:{COLORS['surface']}; border:1px solid {COLORS['border']}; border-radius:4px; }}"
+        )
+        summary_w = QtWidgets.QWidget()
+        s_lay = QtWidgets.QVBoxLayout(summary_w)
+        s_lay.setContentsMargins(8, 8, 8, 8)
+        s_lay.setSpacing(8)
+        s_lay.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
 
-        lhdr = QtWidgets.QHBoxLayout()
-        self.leave_list_lbl = QtWidgets.QLabel("已登記休假清單：")
-        self.leave_list_lbl.setObjectName("SectionTitle")
-        lhdr.addWidget(self.leave_list_lbl)
-        lhdr.addStretch()
-        btn_edit_lv = QtWidgets.QPushButton("✏️ 編輯")
-        btn_edit_lv.clicked.connect(self._edit_selected_leave)
-        btn_del_lv = QtWidgets.QPushButton("🗑 刪除")
-        btn_del_lv.clicked.connect(self._delete_selected_leave)
-        btn_clr_lv = QtWidgets.QPushButton("清除")
-        btn_clr_lv.setStyleSheet(f"background:{COLORS['danger_soft']}; color:{COLORS['danger']};")
-        btn_clr_lv.clicked.connect(self._clear_current_assistant_leaves)
-        lhdr.addWidget(btn_edit_lv)
-        lhdr.addWidget(btn_del_lv)
-        lhdr.addWidget(btn_clr_lv)
-        rb_lay.addLayout(lhdr)
+        # Card 1: Selected Week Quota Summary
+        self.week_summary_card = QtWidgets.QFrame()
+        self.week_summary_card.setObjectName("SubCard")
+        ws_lay = QtWidgets.QVBoxLayout(self.week_summary_card)
+        ws_lay.setContentsMargins(8, 8, 8, 8)
+        ws_lay.setSpacing(4)
 
-        self.leave_table = QtWidgets.QTableWidget(0, 3)
-        self.leave_table.setHorizontalHeaderLabels(["日期", "時段", "起訖時間"])
-        self.leave_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
-        self.leave_table.verticalHeader().setVisible(False)
-        self.leave_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
-        self.leave_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
-        rb_lay.addWidget(self.leave_table, 1)
-        bot_lay.addWidget(right_bot, 1)
+        self.ws_title_lbl = QtWidgets.QLabel("週次摘要")
+        self.ws_title_lbl.setObjectName("SectionTitle")
+        self.ws_title_lbl.setWordWrap(True)
+        self.ws_title_lbl.setMinimumWidth(0)
+        ws_lay.addWidget(self.ws_title_lbl)
 
-        self.splitter.addWidget(bot_card)
-        self.splitter.setSizes([430, 340])
+        self.ws_cycle_lbl = QtWidgets.QLabel("")
+        self.ws_cycle_lbl.setWordWrap(True)
+        self.ws_cycle_lbl.setMinimumWidth(0)
+        ws_lay.addWidget(self.ws_cycle_lbl)
+
+        self.ws_status_lbl = QtWidgets.QLabel("")
+        self.ws_status_lbl.setWordWrap(True)
+        self.ws_status_lbl.setMinimumWidth(0)
+        ws_lay.addWidget(self.ws_status_lbl)
+
+        self.btn_week_no_off = QtWidgets.QPushButton("⚡ 特例：本週不排休（可上 6 天）")
+        self.btn_week_no_off.setCheckable(True)
+        self.btn_week_no_off.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_week_no_off.setToolTip(
+            "人力不足特例：允許該助理此週不排休（可上 6 天班、三診最多 2 天，每週上限 +2 診）"
+        )
+        self.btn_week_no_off.clicked.connect(self._on_toggle_week_no_off)
+        ws_lay.addWidget(self.btn_week_no_off)
+
+        self.ws_metrics_lbl = QtWidgets.QLabel("")
+        self.ws_metrics_lbl.setWordWrap(True)
+        self.ws_metrics_lbl.setMinimumWidth(0)
+        ws_lay.addWidget(self.ws_metrics_lbl)
+
+        self.ws_formula_lbl = QtWidgets.QLabel("")
+        self.ws_formula_lbl.setWordWrap(True)
+        self.ws_formula_lbl.setMinimumWidth(0)
+        self.ws_formula_lbl.setStyleSheet(
+            f"background:{COLORS['primary_soft']}; color:#1E3A8A; font-weight:700; padding:5px 7px; border-radius:4px;"
+        )
+        ws_lay.addWidget(self.ws_formula_lbl)
+
+        self.ws_incomplete_lbl = QtWidgets.QLabel("")
+        self.ws_incomplete_lbl.setWordWrap(True)
+        self.ws_incomplete_lbl.setMinimumWidth(0)
+        self.ws_incomplete_lbl.setStyleSheet(
+            f"background:{COLORS['warning_soft']}; color:#92400E; border:1px solid {COLORS['warning_border']}; "
+            "font-weight:700; padding:4px 6px; border-radius:4px;"
+        )
+        self.ws_incomplete_lbl.setVisible(False)
+        ws_lay.addWidget(self.ws_incomplete_lbl)
+        s_lay.addWidget(self.week_summary_card)
+
+        # Card 1b: Default Assistant Leave Template (Save / Apply / Auto-load)
+        self.leave_template_card = QtWidgets.QFrame()
+        self.leave_template_card.setObjectName("SubCard")
+        lt_lay = QtWidgets.QVBoxLayout(self.leave_template_card)
+        lt_lay.setContentsMargins(8, 7, 8, 7)
+        lt_lay.setSpacing(5)
+        lt_title = QtWidgets.QLabel("📁 預設排假範本（新週期自動帶入）")
+        lt_title.setObjectName("SectionTitle")
+        lt_title.setWordWrap(True)
+        lt_title.setMinimumWidth(0)
+        lt_lay.addWidget(lt_title)
+        self.btn_save_default_leave_tpl = QtWidgets.QPushButton("📌 存為預設排假範本")
+        self.btn_save_default_leave_tpl.setObjectName("PrimaryBtn")
+        self.btn_save_default_leave_tpl.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_save_default_leave_tpl.setToolTip(
+            "將目前四週週期全員排休、特休及不排休設定存成預設範本，切換新週期或建立新月份時自動帶入"
+        )
+        self.btn_save_default_leave_tpl.clicked.connect(self._on_save_default_leave_template)
+        lt_lay.addWidget(self.btn_save_default_leave_tpl)
+        self.btn_apply_default_leave_tpl = QtWidgets.QPushButton("📋 帶入預設排假範本")
+        self.btn_apply_default_leave_tpl.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_apply_default_leave_tpl.setToolTip("將已儲存的預設排假範本覆寫帶入目前四週週期（已鎖定助理會保留）")
+        self.btn_apply_default_leave_tpl.clicked.connect(self._on_apply_default_leave_template)
+        lt_lay.addWidget(self.btn_apply_default_leave_tpl)
+        s_lay.addWidget(self.leave_template_card)
+
+        # Card 2: Pending Confirmation Validation Warnings (資料待確認)
+        self.validation_card = QtWidgets.QFrame()
+        self.validation_card.setStyleSheet(
+            f"QFrame {{ background:{COLORS['danger_soft']}; border:1px solid {COLORS['danger']}; border-radius:4px; }}"
+        )
+        v_lay = QtWidgets.QVBoxLayout(self.validation_card)
+        v_lay.setContentsMargins(8, 6, 8, 6)
+        v_lay.setSpacing(4)
+        self.val_title_lbl = QtWidgets.QLabel("⚠ 資料待確認警示")
+        self.val_title_lbl.setStyleSheet("color:#991B1B; font-weight:700; border:none; background:transparent;")
+        v_lay.addWidget(self.val_title_lbl)
+        self.val_body_lbl = QtWidgets.QLabel("")
+        self.val_body_lbl.setWordWrap(True)
+        self.val_body_lbl.setMinimumWidth(0)
+        self.val_body_lbl.setStyleSheet("color:#7F1D1D; font-size:8.5pt; border:none; background:transparent;")
+        v_lay.addWidget(self.val_body_lbl)
+        self.validation_card.setVisible(False)
+        s_lay.addWidget(self.validation_card)
+
+        # Card 3: Missing Weekly Offs (未選排休人員與週次)
+        self.missing_off_card = QtWidgets.QFrame()
+        self.missing_off_card.setObjectName("SubCard")
+        mo_lay = QtWidgets.QVBoxLayout(self.missing_off_card)
+        mo_lay.setContentsMargins(8, 6, 8, 6)
+        mo_lay.setSpacing(4)
+        self.missing_off_title = QtWidgets.QLabel("未選排休人員與週次")
+        self.missing_off_title.setObjectName("SectionTitle")
+        mo_lay.addWidget(self.missing_off_title)
+
+        self.missing_off_list = QtWidgets.QListWidget()
+        self.missing_off_list.setMaximumHeight(180)
+        self.missing_off_list.itemClicked.connect(self._on_missing_off_clicked)
+        mo_lay.addWidget(self.missing_off_list)
+        s_lay.addWidget(self.missing_off_card)
+
+        # Card 4: Compact Color Legend
+        legend = QtWidgets.QLabel(
+            "圖例：🟣 排休（0 診）｜🔴 特休（2 診/日）｜🎌 國定假日（當週折抵 2 診，限 1 次）｜⬜ 週日固定休"
+        )
+        legend.setObjectName("MutedText")
+        legend.setWordWrap(True)
+        legend.setMinimumWidth(0)
+        s_lay.addWidget(legend)
+
+        summary_scroll.setWidget(summary_w)
+        splitter.addWidget(summary_scroll)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([830, 320])
+        p_lay.addWidget(splitter, 1)
+
+        return page
 
     # ------------------------------------------------------------------
-    # Month Grid Builder (rebuilt only when year/month changes)
+    # 7-Column Sun-Sat 4-Week Cycle Grid Builders
     # ------------------------------------------------------------------
     def _rebuild_month_grids(self, year: int, month: int) -> None:
         self._loaded_ym = (year, month)
-        weeks = month_weeks_mon_sat(year, month)
+        state = self.get_state()
+        target_cyc = (
+            cycle_index_for_date(self._selected_date)
+            if self._selected_date
+            else default_cycle_index_for_state(state)
+        )
+        self._active_cycle = target_cyc
+        self._rebuild_doctor_cycle_grid(target_cyc)
+        self._rebuild_leave_cycle_grid(target_cyc)
 
-        # Clear Top Doctor Grid
+        # Preserve selected date & active cycle across month/tab switches; initialize only if unset
+        if not self._selected_date:
+            c_start, _c_end = cycle_date_range(target_cyc)
+            self._selected_date = (c_start + dt.timedelta(days=1)).isoformat()
+            self._selected_dates = [self._selected_date]
+            self._active_cycle = cycle_index_for_date(self._selected_date)
+
+    def _rebuild_doctor_cycle_grid(self, cycle_idx: int) -> None:
+        """Rebuild Doctor 7-column grid showing ONLY the 4 weeks (28 days = 24 workdays + 4 Sundays) of `cycle_idx`."""
+        self._doc_grid_cycle = int(cycle_idx)
+        cyc_weeks = _cycle_grid_sun_sat(int(cycle_idx))
+
         clear_layout(self.doc_grid)
         self._doctor_cells.clear()
-        self._doc_cell_info.clear()
+        self._doc_cell_widgets.clear()
 
         for col, wd in enumerate(WEEKDAY_HEADERS):
             lbl = QtWidgets.QLabel(wd)
             lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-            lbl.setFixedWidth(112)
             lbl.setFixedHeight(24)
-            is_sat = col == 5
-            lbl.setStyleSheet(
-                f"background:{'#FEE2E2' if is_sat else '#E2E8F0'}; "
-                f"color:{'#B91C1C' if is_sat else COLORS['text']}; font-weight:700; border:none;"
-            )
+            is_sun = col == 0
+            is_sat = col == 6
+            bg = "#E2E8F0" if is_sun else ("#FEE2E2" if is_sat else "#EEF2F6")
+            fg = "#64748B" if is_sun else ("#B91C1C" if is_sat else COLORS["text"])
+            lbl.setStyleSheet(f"background:{bg}; color:{fg}; font-weight:700; border:none;")
             self.doc_grid.addWidget(lbl, 0, col)
+            self.doc_grid.setColumnStretch(col, 1)
 
-        first_valid_date = ""
-        for r_idx, week in enumerate(weeks, start=1):
-            for c_idx, day in enumerate(week):
-                if day == 0:
-                    blank = QtWidgets.QFrame()
-                    blank.setFixedSize(112, 56)
-                    blank.setStyleSheet("background:#F1F5F9; border:none;")
-                    self.doc_grid.addWidget(blank, r_idx, c_idx)
-                else:
-                    date_str = f"{year:04d}-{month:02d}-{day:02d}"
-                    if not first_valid_date:
-                        first_valid_date = date_str
-                    cell = _ClickableFrame()
-                    cell.setFixedSize(112, 56)
-                    cell.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-                    clay = QtWidgets.QVBoxLayout(cell)
-                    clay.setContentsMargins(3, 2, 3, 2)
-                    clay.setSpacing(1)
+        for r_idx, week in enumerate(cyc_weeks, start=1):
+            self.doc_grid.setRowStretch(r_idx, 1)
+            for c_idx, date_str in enumerate(week):
+                d_obj = dt.date.fromisoformat(date_str)
+                is_sun = c_idx == 0
 
-                    top_r = QtWidgets.QHBoxLayout()
-                    top_r.setContentsMargins(0, 0, 0, 0)
-                    d_lbl = QtWidgets.QLabel(f"{month}/{day}")
-                    d_lbl.setStyleSheet("font-size:8pt; border:none; background:transparent;")
-                    g_lbl = QtWidgets.QLabel("")
-                    g_lbl.setStyleSheet(f"font-size:7.5pt; color:{COLORS['danger']}; background:{COLORS['danger_soft']}; padding:0 2px; border:none;")
-                    g_lbl.setVisible(False)
-                    top_r.addWidget(d_lbl)
-                    top_r.addStretch()
-                    top_r.addWidget(g_lbl)
-                    clay.addLayout(top_r)
+                cell = _ClickableFrame()
+                cell.setMinimumHeight(88)
+                cell.setMinimumWidth(92)
+                cell.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
 
-                    chips_lay = QtWidgets.QGridLayout()
-                    chips_lay.setContentsMargins(0, 0, 0, 0)
-                    chips_lay.setSpacing(1)
-                    clay.addLayout(chips_lay)
-                    clay.addStretch()
+                clay = QtWidgets.QVBoxLayout(cell)
+                clay.setContentsMargins(4, 3, 4, 3)
+                clay.setSpacing(2)
 
-                    cell.clicked.connect(lambda d=date_str: self._select_doc_date(d))
-                    cell.double_clicked.connect(lambda d=date_str: self._open_day_dialog(d))
-                    self.doc_grid.addWidget(cell, r_idx, c_idx)
-                    self._doctor_cells[date_str] = cell
-                    self._doc_cell_info[date_str] = (d_lbl, g_lbl, chips_lay)
+                # Top date header row (no cross-month label or gray dimming)
+                top_r = QtWidgets.QHBoxLayout()
+                top_r.setContentsMargins(0, 0, 0, 0)
+                top_r.setSpacing(3)
+                d_txt = f"{d_obj.month}/{d_obj.day}"
+                d_lbl = QtWidgets.QLabel(d_txt)
+                d_lbl.setStyleSheet("font-size:8pt; font-weight:700; border:none; background:transparent;")
+                tag_lbl = QtWidgets.QLabel("")
+                tag_lbl.setVisible(False)
+                top_r.addWidget(d_lbl)
+                top_r.addStretch()
+                top_r.addWidget(tag_lbl)
+                clay.addLayout(top_r)
 
-        if not self._selected_doc_date or self._selected_doc_date not in self._doctor_cells:
-            self._selected_doc_date = first_valid_date
+                # Body container (Sunday fixed off / unprovided / 3 period rows)
+                body_w = QtWidgets.QWidget()
+                body_w.setStyleSheet("background:transparent; border:none;")
+                body_lay = QtWidgets.QVBoxLayout(body_w)
+                body_lay.setContentsMargins(0, 0, 0, 0)
+                body_lay.setSpacing(2)
+                clay.addWidget(body_w, 1)
 
-        # Clear Bottom Leave Grid (pre-create 2 fixed labels per cell for zero-destroy updates!)
+                cell.clicked.connect(lambda _mods=None, d=date_str: self._on_doc_cell_clicked(d))
+                cell.double_clicked.connect(lambda d=date_str: self._open_day_dialog(d))
+
+                self.doc_grid.addWidget(cell, r_idx, c_idx)
+                self._doctor_cells[date_str] = cell
+                self._doc_cell_widgets[date_str] = {
+                    "date_lbl": d_lbl,
+                    "tag_lbl": tag_lbl,
+                    "body_lay": body_lay,
+                    "is_cross": False,
+                    "is_sun": is_sun,
+                }
+
+    def _rebuild_leave_cycle_grid(self, cycle_idx: int) -> None:
+        """Rebuild Assistant Leave 7-column grid showing ONLY the 4 weeks (28 days) of `cycle_idx`."""
+        self._leave_grid_cycle = int(cycle_idx)
+        cyc_weeks = _cycle_grid_sun_sat(int(cycle_idx))
+
         clear_layout(self.leave_grid)
         self._leave_cells.clear()
-        self._leave_cell_labels.clear()
+        self._leave_cell_widgets.clear()
 
         for col, wd in enumerate(WEEKDAY_HEADERS):
             lbl = QtWidgets.QLabel(wd)
             lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-            lbl.setFixedWidth(66)
-            lbl.setFixedHeight(22)
-            is_sat = col == 5
-            lbl.setStyleSheet(
-                f"background:{'#FEE2E2' if is_sat else '#E2E8F0'}; "
-                f"color:{'#B91C1C' if is_sat else COLORS['text']}; font-weight:700; border:none;"
-            )
+            lbl.setFixedHeight(24)
+            is_sun = col == 0
+            is_sat = col == 6
+            bg = "#E2E8F0" if is_sun else ("#FEE2E2" if is_sat else "#EEF2F6")
+            fg = "#64748B" if is_sun else ("#B91C1C" if is_sat else COLORS["text"])
+            lbl.setStyleSheet(f"background:{bg}; color:{fg}; font-weight:700; border:none;")
             self.leave_grid.addWidget(lbl, 0, col)
+            self.leave_grid.setColumnStretch(col, 1)
 
-        for r_idx, week in enumerate(weeks, start=1):
-            for c_idx, day in enumerate(week):
-                if day == 0:
-                    blank = QtWidgets.QFrame()
-                    blank.setFixedSize(66, 36)
-                    blank.setStyleSheet("background:#F1F5F9; border:none;")
-                    self.leave_grid.addWidget(blank, r_idx, c_idx)
-                else:
-                    date_str = f"{year:04d}-{month:02d}-{day:02d}"
-                    cell = _ClickableFrame()
-                    cell.setFixedSize(66, 36)
-                    clay = QtWidgets.QVBoxLayout(cell)
-                    clay.setContentsMargins(2, 1, 2, 1)
-                    clay.setSpacing(0)
-                    clay.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        for r_idx, week in enumerate(cyc_weeks, start=1):
+            self.leave_grid.setRowStretch(r_idx, 1)
+            for c_idx, date_str in enumerate(week):
+                d_obj = dt.date.fromisoformat(date_str)
 
-                    d_lbl = QtWidgets.QLabel(f"{month}/{day}")
-                    d_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-                    b_lbl = QtWidgets.QLabel("")
-                    b_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-                    b_lbl.setVisible(False)
-                    clay.addWidget(d_lbl)
-                    clay.addWidget(b_lbl)
+                cell = _ClickableFrame()
+                cell.setMinimumHeight(82)
+                cell.setMinimumWidth(86)
+                cell.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
 
-                    cell.clicked.connect(lambda d=date_str: self.toggle_leave_date(d))
-                    self.leave_grid.addWidget(cell, r_idx, c_idx)
-                    self._leave_cells[date_str] = cell
-                    self._leave_cell_labels[date_str] = (d_lbl, b_lbl)
+                clay = QtWidgets.QVBoxLayout(cell)
+                clay.setContentsMargins(4, 3, 4, 3)
+                clay.setSpacing(2)
+
+                top_r = QtWidgets.QHBoxLayout()
+                top_r.setContentsMargins(0, 0, 0, 0)
+                top_r.setSpacing(2)
+                d_txt = f"{d_obj.month}/{d_obj.day}"
+                d_lbl = QtWidgets.QLabel(d_txt)
+                d_lbl.setStyleSheet("font-size:8.5pt; font-weight:700; border:none; background:transparent;")
+                d_lbl.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+                lock_lbl = QtWidgets.QLabel("")
+                lock_lbl.setVisible(False)
+                lock_lbl.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+                top_r.addWidget(d_lbl)
+                top_r.addStretch()
+                top_r.addWidget(lock_lbl)
+                clay.addLayout(top_r)
+
+                hol_lbl = QtWidgets.QLabel("")
+                hol_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                hol_lbl.setVisible(False)
+                hol_lbl.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+                clay.addWidget(hol_lbl)
+
+                badge_lbl = QtWidgets.QLabel("")
+                badge_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                badge_lbl.setWordWrap(True)
+                badge_lbl.setVisible(False)
+                badge_lbl.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+                clay.addWidget(badge_lbl)
+                clay.addStretch()
+
+                cell.setObjectName("LeaveCell")
+                cell.clicked.connect(lambda mods, d=date_str: self._on_leave_cell_clicked(d, mods))
+
+                self.leave_grid.addWidget(cell, r_idx, c_idx)
+                self._leave_cells[date_str] = cell
+                self._leave_cell_widgets[date_str] = {
+                    "date_lbl": d_lbl,
+                    "lock_lbl": lock_lbl,
+                    "hol_lbl": hol_lbl,
+                    "badge_lbl": badge_lbl,
+                }
 
     # ------------------------------------------------------------------
-    # Refresh & In-Place Updates
+    # Main Refresh
     # ------------------------------------------------------------------
     def refresh(self) -> None:
         state = self.get_state()
+        sync_national_holidays(state)
         if self._loaded_ym != (state.year, state.month):
             self._rebuild_month_grids(state.year, state.month)
 
-        self._rebuild_doctor_filter_bar()
-        self._render_doctor_calendar()
+        if not self._selected_date:
+            c_start, _c_end = cycle_date_range(default_cycle_index_for_state(state))
+            self._selected_date = (c_start + dt.timedelta(days=1)).isoformat()
+        if not self._selected_dates:
+            self._selected_dates = [self._selected_date]
+        self._active_cycle = cycle_index_for_date(self._selected_date)
+        if self._doc_grid_cycle != self._active_cycle:
+            self._rebuild_doctor_cycle_grid(self._active_cycle)
+        if self._leave_grid_cycle != self._active_cycle:
+            self._rebuild_leave_cycle_grid(self._active_cycle)
 
         active_names = [a.name for a in state.active_assistants()]
         if not self._selected_assistant_name or self._selected_assistant_name not in active_names:
             self._selected_assistant_name = active_names[0] if active_names else ""
 
-        self._refresh_assistant_controls()
+        self._update_header_badges()
+        self._sync_leave_cycle_selector()
+        self._rebuild_doctor_filter_bar()
+        self._render_doctor_calendar()
+        self._refresh_assistant_combo()
+        self._sync_week_lock_controls()
         self._render_leave_calendar()
-        self._refresh_leave_table()
+        self._render_weekly_summary_panel()
 
+    def _sync_leave_cycle_selector(self) -> None:
+        state = self.get_state()
+        first_c = cycle_index_for_date(f"{state.year:04d}-{state.month:02d}-01")
+        last_d = dt.date(state.year, state.month, calendar.monthrange(state.year, state.month)[1])
+        last_c = cycle_index_for_date(last_d)
+        c_idxs = sorted(
+            {
+                c
+                for c in range(max(1, min(first_c, self._active_cycle) - 1), max(last_c, self._active_cycle) + 2)
+                if c >= 1
+            }
+        )
+        for cb in (self.leave_cycle_cb, self.doc_cycle_cb):
+            cb.blockSignals(True)
+            cb.clear()
+            sel_pos = 0
+            for idx, c_i in enumerate(c_idxs):
+                cs, ce = cycle_date_range(c_i)
+                cb.addItem(f"第 {c_i} 週期 ({cs.month}/{cs.day}–{ce.month}/{ce.day})", c_i)
+                if c_i == self._active_cycle:
+                    sel_pos = idx
+            cb.setCurrentIndex(sel_pos)
+            cb.blockSignals(False)
+        self.btn_prev_cycle.setEnabled(self._active_cycle > 1)
+        self.btn_doc_prev_cycle.setEnabled(self._active_cycle > 1)
+
+    def _on_doc_cycle_combo_changed(self, idx: int) -> None:
+        if idx < 0:
+            return
+        c_idx = self.doc_cycle_cb.itemData(idx)
+        if c_idx is not None:
+            self.select_cycle(int(c_idx))
+
+    def _on_leave_cycle_combo_changed(self, idx: int) -> None:
+        if idx < 0:
+            return
+        c_idx = self.leave_cycle_cb.itemData(idx)
+        if c_idx is not None:
+            self.select_cycle(int(c_idx))
+
+    def _update_header_badges(self) -> None:
+        state = self.get_state()
+        self.trial_demo_badge.setVisible(bool(state.is_trial_demo_data))
+        if self._selected_date:
+            c_idx = cycle_index_for_date(self._selected_date)
+            self._active_cycle = c_idx
+            c_start, c_end = cycle_date_range(c_idx)
+            self.cycle_badge.setText(
+                f"第 {c_idx} 週期 ({c_start.month}/{c_start.day}–{c_end.month}/{c_end.day})"
+            )
+            self.selected_date_badge.setText(f"選取：{format_short_date(self._selected_date)}")
+        else:
+            self.cycle_badge.setText("")
+            self.selected_date_badge.setText("")
+
+    # ------------------------------------------------------------------
+    # Doctor Calendar Rendering & Interaction
+    # ------------------------------------------------------------------
     def _rebuild_doctor_filter_bar(self) -> None:
         state = self.get_state()
         prev_checked = {k: cb.isChecked() for k, cb in self.doctor_filter_checks.items()}
         clear_layout(self.doc_filter_lay)
         self.doctor_filter_checks.clear()
 
-        for code in state.active_doctor_codes():
+        doc_rank = {code: idx for idx, code in enumerate(DOCTOR_ORDER)}
+        codes = sorted(state.active_doctor_codes(), key=lambda c: (doc_rank.get(c, 99), c))
+
+        for code in codes:
             rule = state.doctor_rules[code]
             st = get_doctor_style(code, rule.color)
-            cb = QtWidgets.QCheckBox(f"{code} {rule.name}")
+            cb = QtWidgets.QCheckBox(format_doctor_display(code, rule.name))
             cb.setChecked(prev_checked.get(code, True))
             cb.setStyleSheet(
-                f"QCheckBox {{ background:{st['solid_bg']}; color:{st['solid_fg']}; "
-                f"font-weight:700; padding:2px 6px; border-radius:4px; border:1px solid {st['accent']}; }}"
+                f"QCheckBox {{ background:{st['bg']}; color:{st['fg']}; "
+                f"font-weight:700; padding:2px 6px; border-radius:4px; border:1px solid {st['border']}; }}"
             )
             cb.stateChanged.connect(self._render_doctor_calendar)
             self.doc_filter_lay.addWidget(cb)
             self.doctor_filter_checks[code] = cb
-
-    def set_doctor_filter(self, code: str, enabled: bool) -> None:
-        if code in self.doctor_filter_checks:
-            self.doctor_filter_checks[code].setChecked(enabled)
 
     def _set_all_doctors(self, enabled: bool) -> None:
         for cb in self.doctor_filter_checks.values():
@@ -514,609 +1220,1309 @@ class CalendarTab(QtWidgets.QWidget):
             cb.blockSignals(False)
         self._render_doctor_calendar()
 
-    def _select_doc_date(self, date_str: str) -> None:
-        old = self._selected_doc_date
-        if old == date_str:
-            return
-        self._selected_doc_date = date_str
-        state = self.get_state()
-        result = self.get_result()
-        gap_dates = {g.date: 0 for g in (result.gaps if result else [])}
-        for g in (result.gaps if result else []):
-            gap_dates[g.date] += 1
-        for d in (old, date_str):
-            if d in self._doctor_cells:
-                self._style_doc_cell_frame(d, state, gap_dates.get(d, 0))
-        self._render_doc_side_panel()
+    def _on_doc_cell_clicked(self, date_str: str) -> None:
+        self.set_selected_date(date_str)
+        self._open_day_dialog(date_str)
+
+    def _on_doc_chip_clicked(self, date_str: str) -> None:
+        self.set_selected_date(date_str)
+        self._open_day_dialog(date_str)
 
     def _style_doc_cell_frame(self, date_str: str, state: AppState, gap_count: int) -> None:
         cell = self._doctor_cells[date_str]
-        d_lbl, g_lbl, _ = self._doc_cell_info[date_str]
-        is_sel = date_str == self._selected_doc_date
-        has_clinics = any(c.date == date_str for c in state.active_clinics())
-        is_pending = date_str in state.pending_dates and not has_clinics
+        info = self._doc_cell_widgets[date_str]
+        d_lbl: QtWidgets.QLabel = info["date_lbl"]  # type: ignore[assignment]
+        tag_lbl: QtWidgets.QLabel = info["tag_lbl"]  # type: ignore[assignment]
+        is_cross = bool(info["is_cross"])
+        is_sun = bool(info["is_sun"])
+        is_sel = date_str == self._selected_date
+        status = date_data_status(state, date_str)
         hol_name = state.holiday_dates.get(date_str, "")
 
-        if is_sel:
-            cell.setStyleSheet(f"QFrame {{ background:{COLORS['today_bg']}; border:2px solid {COLORS['primary']}; }}")
-            d_color = COLORS["danger"] if hol_name else COLORS["primary"]
-            d_lbl.setStyleSheet(f"font-size:8pt; font-weight:700; color:{d_color}; border:none; background:transparent;")
-        elif is_pending:
-            cell.setStyleSheet(f"QFrame {{ background:{COLORS['warning_soft']}; border:1px solid {COLORS['warning_border']}; }}")
-            d_color = COLORS["danger"] if hol_name else "#92400E"
-            d_lbl.setStyleSheet(f"font-size:8pt; font-weight:{'700' if hol_name else '400'}; color:{d_color}; border:none; background:transparent;")
+        if is_sun:
+            bg = "#F1F5F9"
+            bdr = f"2px solid {COLORS['primary']}" if is_sel else "none"
+            d_fg = COLORS["primary"] if is_sel else "#64748B"
+        elif is_sel:
+            bg = COLORS["today_bg"]
+            bdr = f"2px solid {COLORS['primary']}"
+            d_fg = COLORS["danger"] if hol_name else COLORS["primary"]
+        elif status == "unprovided":
+            bg = COLORS["warning_soft"]
+            bdr = f"1px solid {COLORS['warning_border']}"
+            d_fg = "#92400E"
         elif gap_count > 0:
-            bg_col = "#FFF1F2" if hol_name else COLORS["surface"]
-            cell.setStyleSheet(f"QFrame {{ background:{bg_col}; border:2px solid {COLORS['danger']}; }}")
-            d_color = COLORS["danger"] if hol_name else COLORS["text"]
-            d_lbl.setStyleSheet(f"font-size:8pt; font-weight:{'700' if hol_name else '400'}; color:{d_color}; border:none; background:transparent;")
+            bg = "#FFF1F2"
+            bdr = f"2px solid {COLORS['danger']}"
+            d_fg = COLORS["danger"] if hol_name else COLORS["text"]
         elif hol_name:
-            cell.setStyleSheet("QFrame { background:#FEE2E2; border:1px solid #FCA5A5; }")
-            d_lbl.setStyleSheet("font-size:8pt; font-weight:700; color:#B91C1C; border:none; background:transparent;")
+            bg = "#FFF1F2"
+            bdr = "1px solid #FCA5A5"
+            d_fg = "#B91C1C"
         else:
-            cell.setStyleSheet(f"QFrame {{ background:{COLORS['surface']}; border:none; }}")
-            d_lbl.setStyleSheet(f"font-size:8pt; color:{COLORS['text']}; border:none; background:transparent;")
+            bg = COLORS["surface"]
+            bdr = "none"
+            d_fg = COLORS["text"]
+
+        cell.setStyleSheet(f"QFrame {{ background:{bg}; border:{bdr}; }}")
+        d_lbl.setStyleSheet(f"font-size:8pt; font-weight:700; color:{d_fg}; border:none; background:transparent;")
+
+        short_h = short_holiday_label(hol_name)
+        if gap_count > 0:
+            tag_lbl.setText(f"{short_h} 缺{gap_count}" if short_h else f"缺{gap_count}")
+            tag_lbl.setStyleSheet(
+                f"font-size:7pt; font-weight:700; color:#FFFFFF; background:{COLORS['danger']}; "
+                "padding:0px 3px; border-radius:2px; border:none;"
+            )
+            tag_lbl.setVisible(True)
+        elif hol_name:
+            tag_lbl.setText(short_h or "國定假日")
+            tag_lbl.setStyleSheet(
+                "font-size:7pt; font-weight:700; color:#B91C1C; background:#FEE2E2; "
+                "padding:0px 3px; border-radius:2px; border:none;"
+            )
+            tag_lbl.setVisible(True)
+        else:
+            tag_lbl.setVisible(False)
 
         if hol_name:
-            cell.setToolTip(f"🎌 國定假日：{hol_name}（該週每位助理上限 {state.holiday_weekly_clinic_cap} 診）")
+            cell.setToolTip(f"國定假日：{hol_name}（當週折抵 2 診，同週多假日限 1 次）")
+        elif is_sun:
+            cell.setToolTip("🔒 週日整天固定休診（已鎖定）")
         else:
-            cell.setToolTip("")
-
-        if gap_count > 0:
-            g_lbl.setText(f"缺{gap_count}")
-            g_lbl.setVisible(True)
-        elif hol_name:
-            g_lbl.setText(f"🎌{hol_name[:3]}")
-            g_lbl.setVisible(True)
-        else:
-            g_lbl.setVisible(False)
+            cell.setToolTip("點擊開啟當日門診明細（早班／午班／晚班）")
 
     def _render_doctor_calendar(self) -> None:
         state = self.get_state()
         result = self.get_result()
+        doc_rank = {code: idx for idx, code in enumerate(DOCTOR_ORDER)}
 
-        clinics_by_date: dict[str, dict[str, set[str]]] = {}
+        # Group active clinics by (date, period)
+        clinics_by_dp: dict[tuple[str, str], list[ClinicSession]] = {}
         for c in state.active_clinics():
-            clinics_by_date.setdefault(c.date, {}).setdefault(c.doctor_code, set()).add(c.period)
+            clinics_by_dp.setdefault((c.date, c.period), []).append(c)
 
         gap_dates: dict[str, int] = {}
         if result is not None:
             for g in result.gaps:
                 gap_dates[g.date] = gap_dates.get(g.date, 0) + 1
 
-        visible_docs = [code for code, cb in self.doctor_filter_checks.items() if cb.isChecked()]
+        visible_docs = {code for code, cb in self.doctor_filter_checks.items() if cb.isChecked()}
 
-        for date_str in self._doctor_cells:
+        # Cycle clinic count summary pills (scoped to active 4-week cycle dates)
+        cyc_date_set = set(self._doctor_cells.keys())
+        active_codes = sorted(state.active_doctor_codes(), key=lambda c: (doc_rank.get(c, 99), c))
+        doc_counts: dict[str, int] = {code: 0 for code in active_codes}
+        total = 0
+        for c in state.active_clinics():
+            if cyc_date_set and c.date not in cyc_date_set:
+                continue
+            total += 1
+            doc_counts[c.doctor_code] = doc_counts.get(c.doctor_code, 0) + 1
+
+        clear_layout(self.doc_counts_lay)
+        tot_lbl = QtWidgets.QLabel(f"<b>本週期共 {total} 診：</b>")
+        self.doc_counts_lay.addWidget(tot_lbl)
+        for code in active_codes:
+            rule = state.doctor_rules.get(code)
+            st = get_doctor_style(code, rule.color if rule else None)
+            p = QtWidgets.QLabel(f" {format_doctor_display(code)} {doc_counts.get(code, 0)} ")
+            p.setStyleSheet(
+                f"background:{st['bg']}; color:{st['fg']}; border:1px solid {st['border']}; "
+                "font-size:8pt; font-weight:700; padding:1px 5px; border-radius:3px;"
+            )
+            self.doc_counts_lay.addWidget(p)
+
+        # Render each cell in 7-column Sun-Sat grid
+        for date_str, cell in self._doctor_cells.items():
             self._style_doc_cell_frame(date_str, state, gap_dates.get(date_str, 0))
-            _, _, chips_lay = self._doc_cell_info[date_str]
-            clear_layout(chips_lay)
+            info = self._doc_cell_widgets[date_str]
+            body_lay: QtWidgets.QVBoxLayout = info["body_lay"]  # type: ignore[assignment]
+            is_sun = bool(info["is_sun"])
+            clear_layout(body_lay)
 
-            doc_map = clinics_by_date.get(date_str, {})
-            shown = [code for code in visible_docs if code in doc_map]
-            ncols = 3 if len(shown) >= 5 else 2
-            for idx, code in enumerate(shown):
-                rule = state.doctor_rules.get(code)
-                st = get_doctor_style(code, rule.color if rule else None)
-                lbl = QtWidgets.QLabel(f"{code} {_compact_periods_label(doc_map[code])}")
-                lbl.setStyleSheet(
-                    f"background:{st['solid_bg']}; color:{st['solid_fg']}; font-size:7.5pt; "
-                    "padding:0px 2px; border-radius:2px; border:none;"
+            status = date_data_status(state, date_str)
+            if is_sun:
+                sun_lbl = QtWidgets.QLabel("🔒 週日固定休")
+                sun_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                sun_lbl.setStyleSheet(
+                    "color:#64748B; background:#E2E8F0; font-size:8pt; font-weight:700; "
+                    "padding:2px 4px; border-radius:3px; border:none;"
                 )
-                chips_lay.addWidget(lbl, idx // ncols, idx % ncols)
+                body_lay.addWidget(sun_lbl)
+                if status == "unprovided":
+                    pend = QtWidgets.QLabel("待確認")
+                    pend.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                    pend.setStyleSheet(
+                        f"color:#92400E; background:{COLORS['warning_soft']}; font-size:7.5pt; "
+                        "font-weight:700; padding:1px 4px; border-radius:3px; border:none;"
+                    )
+                    body_lay.addWidget(pend)
+                body_lay.addStretch()
+                continue
+
+            if status == "unprovided":
+                pend = QtWidgets.QLabel("待確認")
+                pend.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                pend.setStyleSheet(
+                    f"color:#92400E; background:{COLORS['warning_soft']}; "
+                    f"border:1px solid {COLORS['warning_border']}; font-size:8pt; font-weight:700; "
+                    "padding:3px 4px; border-radius:3px;"
+                )
+                body_lay.addWidget(pend)
+                body_lay.addStretch()
+                continue
+
+            # Render 早班 / 午班 / 晚班 rows
+            for period in PERIODS:
+                p_row = QtWidgets.QHBoxLayout()
+                p_row.setContentsMargins(0, 0, 0, 0)
+                p_row.setSpacing(3)
+
+                p_lbl = QtWidgets.QLabel(PERIOD_ROW_LABELS[period])
+                p_lbl.setFixedWidth(26)
+                p_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop | QtCore.Qt.AlignmentFlag.AlignLeft)
+                p_lbl.setStyleSheet(
+                    f"font-size:7.5pt; font-weight:700; color:{COLORS['text_subtle']}; "
+                    "border:none; background:transparent; padding-top:1px;"
+                )
+                p_row.addWidget(p_lbl)
+
+                slot_ok, slot_reason = is_clinic_slot_allowed(date_str, period)
+                slot_clinics = sorted(
+                    [c for c in clinics_by_dp.get((date_str, period), []) if c.doctor_code in visible_docs],
+                    key=lambda x: (doc_rank.get(x.doctor_code, 99), x.doctor_code, x.start_time),
+                )
+                if not slot_clinics:
+                    if not slot_ok:
+                        locked_lbl = QtWidgets.QLabel("🔒固定休")
+                        locked_lbl.setToolTip(slot_reason)
+                        locked_lbl.setStyleSheet(
+                            "color:#64748B; background:#E2E8F0; font-size:7pt; font-weight:700; "
+                            "padding:0px 4px; border-radius:2px; border:none;"
+                        )
+                        p_row.addWidget(locked_lbl, 1)
+                    else:
+                        slash = QtWidgets.QLabel("/")
+                        slash.setStyleSheet(
+                            "font-size:7.5pt; color:#94A3B8; border:none; background:transparent;"
+                        )
+                        p_row.addWidget(slash, 1)
+                else:
+                    chips_w = QtWidgets.QWidget()
+                    chips_w.setStyleSheet("background:transparent; border:none;")
+                    chips_flow = _FlowLayout(chips_w, margin=0, h_spacing=2, v_spacing=2)
+                    def_start = DEFAULT_PERIOD_TIMES[period][0]
+                    for c in slot_clinics:
+                        rule = state.doctor_rules.get(c.doctor_code)
+                        st = get_doctor_style(c.doctor_code, rule.color if rule else None)
+                        code_txt = format_doctor_display(c.doctor_code)
+                        if c.start_time and c.start_time != def_start:
+                            chip_txt = f"{code_txt} {c.start_time}"
+                        else:
+                            chip_txt = code_txt
+                        tip = f"{format_doctor_display(c.doctor_code, rule.name if rule else '')} {PERIOD_ROW_LABELS[period]} {c.start_time}–{c.end_time}"
+                        btn = _DoctorChipButton(chip_txt, st, tooltip=tip)
+                        btn.clicked.connect(lambda _ch=False, d=date_str: self._on_doc_chip_clicked(d))
+                        chips_flow.addWidget(btn)
+                    p_row.addWidget(chips_w, 1)
+
+                body_lay.addLayout(p_row)
+
+            body_lay.addStretch()
 
         self._render_doc_side_panel()
 
     def _render_doc_side_panel(self) -> None:
         state = self.get_state()
         result = self.get_result()
+        date_str = self._selected_date
+        doc_rank = {code: idx for idx, code in enumerate(DOCTOR_ORDER)}
 
-        # Monthly count pills
-        active_codes = state.active_doctor_codes()
-        doc_counts: dict[str, int] = {code: 0 for code in active_codes}
-        total = 0
-        for c in state.active_clinics():
-            total += 1
-            doc_counts[c.doctor_code] = doc_counts.get(c.doctor_code, 0) + 1
-
-        clear_layout(self.summary_lay)
-
-        self.summary_lay.addWidget(QtWidgets.QLabel(f"<b>本月共 {total} 診：</b>"))
-        for code in active_codes:
-            rule = state.doctor_rules.get(code)
-            st = get_doctor_style(code, rule.color if rule else None)
-            p = QtWidgets.QLabel(f" {code} {doc_counts.get(code, 0)} ")
-            p.setStyleSheet(f"background:{st['solid_bg']}; color:{st['solid_fg']}; font-size:8pt; font-weight:700; padding:1px 5px; border-radius:3px;")
-            self.summary_lay.addWidget(p)
-        self.summary_lay.addStretch()
-
-        # Selected day clinics with 14px blank spacer between AM / PM / EVE!
-        date_str = self._selected_doc_date
         if date_str:
-            self.day_detail_title.setText(f"📅 {format_short_date(date_str)} 門診明細")
+            self.day_detail_title.setText(f"📅 {format_short_date(date_str)} 明細")
+            status = date_data_status(state, date_str)
+            hol_name = state.holiday_dates.get(date_str, "")
+            parts: list[str] = [format_week_label(week_key_for_date(date_str))]
+            if status == "sunday_closed":
+                parts.append("週日固定休")
+            elif status == "unprovided":
+                parts.append("⚠ 資料未提供（待確認）")
+            elif status == "confirmed_closed":
+                parts.append("已確認無診（/）")
+            if hol_name:
+                parts.append(f"🎌 國定假日：{hol_name}")
+            self.day_status_hint.setText(" ｜ ".join(parts))
+        else:
+            self.day_detail_title.setText("📅 當日門診明細")
+            self.day_status_hint.setText("")
 
         clear_layout(self.detail_lay)
-
-        day_clinics = sorted(
-            [c for c in state.active_clinics() if c.date == date_str],
-            key=lambda c: ({"AM": 0, "PM": 1, "EVE": 2}.get(c.period, 9), c.start_time, c.doctor_code),
-        )
-        if not day_clinics:
-            lbl = QtWidgets.QLabel("當日目前無門診，可點右上角「✏️ 編輯／加診」新增。")
-            lbl.setObjectName("MutedText")
-            lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-            self.detail_lay.addWidget(lbl)
+        if not date_str:
             return
 
         gap_map = {g.task_id: g for g in (result.gaps if result else [])}
-        prev_period: Optional[str] = None
-        for c in day_clinics:
-            if prev_period is not None and c.period != prev_period:
-                spacer = QtWidgets.QWidget()
-                spacer.setFixedHeight(14)
-                spacer.setStyleSheet("background:transparent;")
-                self.detail_lay.addWidget(spacer)
-            prev_period = c.period
+        day_clinics = [c for c in state.active_clinics() if c.date == date_str]
+        status = date_data_status(state, date_str)
 
-            doc_rule = state.doctor_rules.get(c.doctor_code)
-            st = get_doctor_style(c.doctor_code, doc_rule.color if doc_rule else None)
-            has_gap = c.id in gap_map
-            card_bg = COLORS["danger_soft"] if has_gap else st["bg"]
-            border_col = COLORS["danger"] if has_gap else st["accent"]
+        for period in PERIODS:
+            p_lbl = QtWidgets.QLabel(f"【{PERIOD_ROW_LABELS[period]}】")
+            p_lbl.setStyleSheet(f"font-weight:700; color:{COLORS['text']}; border:none; background:transparent;")
+            self.detail_lay.addWidget(p_lbl)
 
-            row = _ClickableFrame()
-            row.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-            row.setStyleSheet(f"QFrame {{ background:{card_bg}; border:1px solid {border_col}; border-radius:4px; }}")
-            rlay = QtWidgets.QHBoxLayout(row)
-            rlay.setContentsMargins(7, 4, 7, 4)
-            rlay.setSpacing(6)
+            p_clinics = sorted(
+                [c for c in day_clinics if c.period == period],
+                key=lambda x: (doc_rank.get(x.doctor_code, 99), x.doctor_code, x.start_time),
+            )
+            if not p_clinics:
+                empty_txt = "待確認" if status == "unprovided" else "/（無診）"
+                el = QtWidgets.QLabel(f"  {empty_txt}")
+                el.setObjectName("MutedText")
+                self.detail_lay.addWidget(el)
+                continue
 
-            doc_rule = state.doctor_rules.get(c.doctor_code)
-            doc_name = doc_rule.name if doc_rule else c.doctor_code
-            pill = QtWidgets.QLabel(f" {c.doctor_code} {doc_name} ")
-            pill.setStyleSheet(f"background:{st['solid_bg']}; color:{st['solid_fg']}; font-size:8pt; font-weight:700; padding:1px 5px; border-radius:3px; border:none;")
-            rlay.addWidget(pill)
+            for c in p_clinics:
+                rule = state.doctor_rules.get(c.doctor_code)
+                st = get_doctor_style(c.doctor_code, rule.color if rule else None)
+                has_gap = c.id in gap_map
+                card = _ClickableFrame()
+                card.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+                card.setStyleSheet(
+                    f"QFrame {{ background:{COLORS['danger_soft'] if has_gap else st['bg']}; "
+                    f"border:1px solid {COLORS['danger'] if has_gap else st['border']}; border-radius:4px; }}"
+                )
+                rl = QtWidgets.QVBoxLayout(card)
+                rl.setContentsMargins(6, 4, 6, 4)
+                rl.setSpacing(2)
 
-            p_lbl = QtWidgets.QLabel(f"{PERIOD_LABELS.get(c.period, c.period)} {c.start_time}–{c.end_time}")
-            p_lbl.setStyleSheet(f"color:{st['fg']}; font-weight:700; border:none; background:transparent;")
-            rlay.addWidget(p_lbl)
+                disp = format_doctor_display(c.doctor_code, rule.name if rule else "")
+                def_s, def_e = DEFAULT_PERIOD_TIMES[period]
+                sp = " ★" if (c.start_time != def_s or c.end_time != def_e) else ""
+                top_l = QtWidgets.QLabel(f"<b>{disp}</b>  {c.start_time}–{c.end_time}{sp}")
+                top_l.setStyleSheet(f"color:{st['fg']}; border:none; background:transparent;")
+                rl.addWidget(top_l)
 
-            assigned = result.clinic_assignments.get(c.id, []) if result else []
-            lock_set = set(c.locked_assistants)
-            if assigned:
-                asst_txt = "、".join(f"🔒{n}" if n in lock_set else n for n in assigned)
-            elif c.locked_assistants:
-                asst_txt = "🔒" + "、".join(c.locked_assistants)
+                req_txt = format_clinic_staff_requirement(
+                    c.min_staff, c.desired_staff, c.designated_min_count, c.doctor_code
+                )
+                req_l = QtWidgets.QLabel(req_txt)
+                req_l.setWordWrap(True)
+                req_l.setStyleSheet(
+                    f"color:{st['fg']}; font-size:8pt; font-weight:700; border:none; background:transparent;"
+                )
+                rl.addWidget(req_l)
+
+                def _fmt_name(n: str) -> str:
+                    a_obj = state.assistants.get(n)
+                    return f"{n}(見習)" if (a_obj and getattr(a_obj, "is_trainee", False)) else n
+
+                assigned = result.clinic_assignments.get(c.id, []) if result else []
+                lock_set = set(c.locked_assistants)
+                if assigned:
+                    asst_txt = "已排：" + "、".join(
+                        f"🔒{_fmt_name(n)}" if n in lock_set else _fmt_name(n) for n in assigned
+                    )
+                elif c.locked_assistants:
+                    asst_txt = "🔒" + "、".join(_fmt_name(n) for n in c.locked_assistants)
+                else:
+                    asst_txt = "尚未排班"
+                a_l = QtWidgets.QLabel(asst_txt)
+                a_l.setWordWrap(True)
+                a_l.setStyleSheet("font-size:8.5pt; border:none; background:transparent;")
+                rl.addWidget(a_l)
+
+                if has_gap:
+                    g_l = QtWidgets.QLabel(f"⚠ {gap_map[c.id].summary}")
+                    g_l.setWordWrap(True)
+                    g_l.setStyleSheet(f"color:{COLORS['danger']}; font-size:8pt; font-weight:700; border:none; background:transparent;")
+                    rl.addWidget(g_l)
+
+                card.clicked.connect(lambda _mods=None, cl=c: self._open_single_clinic_editor(cl))
+                self.detail_lay.addWidget(card)
+
+    # ------------------------------------------------------------------
+    # Assistant Leave Calendar Rendering & Actions
+    # ------------------------------------------------------------------
+    def _refresh_assistant_combo(self) -> None:
+        state = self.get_state()
+        active_list = state.active_assistants()
+        active_names = [a.name for a in active_list]
+        if self._selected_assistant_name not in active_names:
+            self._selected_assistant_name = active_names[0] if active_names else ""
+
+        c_idx = max(1, int(self._active_cycle or 1))
+        self.assistant_combo.blockSignals(True)
+        self.assistant_combo.clear()
+        cur_locked = False
+        for idx, a in enumerate(active_list):
+            if getattr(a, "is_trainee", False):
+                disp_a = f"{a.name}（見習）"
+                fg_hex = "#64748B"
             else:
-                asst_txt = f"需求 {c.min_staff + c.extra_support} 人（尚未排班）"
+                locked_a = is_assistant_cycle_locked(state, a.name, c_idx)
+                done_wks, total_wks, _miss = assistant_cycle_off_progress(state, a, c_idx)
+                if locked_a:
+                    disp_a = f"{a.name} 🔒"
+                    fg_hex = "#94A3B8"
+                else:
+                    disp_a = f"{a.name} ({done_wks}/{total_wks})"
+                    fg_hex = "#0F172A"
+                if a.name == self._selected_assistant_name:
+                    cur_locked = locked_a
+            self.assistant_combo.addItem(disp_a, a.name)
+            self.assistant_combo.setItemData(
+                idx, QtGui.QBrush(QtGui.QColor(fg_hex)), QtCore.Qt.ItemDataRole.ForegroundRole
+            )
+        if self._selected_assistant_name in active_names:
+            self.assistant_combo.setCurrentIndex(active_names.index(self._selected_assistant_name))
+        self.assistant_combo.setStyleSheet(
+            "font-weight:700; color:#94A3B8;" if cur_locked else "font-weight:700; color:#0F172A;"
+        )
+        self.assistant_combo.blockSignals(False)
+        self._refresh_assistant_status_chips()
 
-            a_lbl = QtWidgets.QLabel(asst_txt)
-            a_lbl.setStyleSheet("border:none; background:transparent;")
-            rlay.addWidget(a_lbl, 1)
+    def _refresh_assistant_status_chips(self) -> None:
+        """Render assistant cycle-lock pills: GRAY (#94A3B8) if completed & locked, BLACK (#0F172A) if not."""
+        if not hasattr(self, "assistant_chip_lay"):
+            return
+        state = self.get_state()
+        c_idx = max(1, int(self._active_cycle or 1))
+        clear_layout(self.assistant_chip_lay)
+        self._assistant_status_chips.clear()
 
-            if has_gap:
-                g_lbl = QtWidgets.QLabel(f"⚠ {gap_map[c.id].summary}")
-                g_lbl.setStyleSheet(f"background:{COLORS['danger']}; color:#FFFFFF; font-size:8pt; font-weight:700; padding:1px 5px; border-radius:3px; border:none;")
-                rlay.addWidget(g_lbl)
+        for a in state.active_assistants():
+            if getattr(a, "is_trainee", False):
+                continue
+            locked_a = is_assistant_cycle_locked(state, a.name, c_idx)
+            done_wks, total_wks, _miss = assistant_cycle_off_progress(state, a, c_idx)
+            is_cur = a.name == self._selected_assistant_name
 
-            row.clicked.connect(lambda cl=c: self._open_single_clinic_editor(cl))
-            self.detail_lay.addWidget(row)
+            btn = QtWidgets.QPushButton(f"{a.name} 🔒" if locked_a else f"{a.name} {done_wks}/{total_wks}")
+            btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+            btn.setProperty("assistant_name", a.name)
+            btn.setProperty("cycle_locked", locked_a)
+            fg = "#94A3B8" if locked_a else "#0F172A"
+            bg = "#F1F5F9" if locked_a else "#FFFFFF"
+            bdr = f"2px solid {COLORS['primary']}" if is_cur else ("1px solid #CBD5E1" if locked_a else "1px solid #94A3B8")
+            btn.setStyleSheet(
+                f"QPushButton {{ color:{fg}; background:{bg}; border:{bdr}; "
+                "font-size:8pt; font-weight:700; padding:1px 7px; border-radius:10px; }"
+            )
+            btn.setToolTip(
+                f"{a.name}（第 {c_idx} 週期）："
+                + ("已完成 4 週排休並鎖定（灰字）" if locked_a else f"已選 {done_wks}/{total_wks} 週排休，尚未鎖定（黑字）")
+            )
+            btn.clicked.connect(lambda _chk=False, nm=a.name: self.select_assistant(nm))
+            self.assistant_chip_lay.addWidget(btn)
+            self._assistant_status_chips[a.name] = btn
 
-    # ------------------------------------------------------------------
-    # Assistant Controls & Leave Calendar (Zero Top-Calendar Refresh!)
-    # ------------------------------------------------------------------
+    def _on_assistant_combo_changed(self, idx: int) -> None:
+        if idx < 0:
+            return
+        name = self.assistant_combo.itemData(idx)
+        if name:
+            self.select_assistant(name)
+
+    def _on_batch_mode_toggled(self, checked: bool) -> None:
+        if not checked and self._selected_date:
+            self._selected_dates = [self._selected_date]
+            self._refresh_selected_highlights()
+        self._update_batch_count_label()
+
+    def _update_batch_count_label(self) -> None:
+        cnt = len(self._selected_dates)
+        if self.chk_batch_select.isChecked() or cnt > 1:
+            self.batch_count_lbl.setText(f"已選 {cnt} 天")
+        else:
+            self.batch_count_lbl.setText("")
+
+    def _update_leave_mode_ui(self) -> None:
+        if not hasattr(self, "leave_mode_banner"):
+            return
+        st_off = LEAVE_CATEGORY_STYLES["scheduled_off"]
+        st_ann = LEAVE_CATEGORY_STYLES["annual_leave"]
+        if self._leave_click_mode == "annual_leave":
+            self.btn_annual_leave.setText("✓ 特休日")
+            self.btn_annual_leave.setStyleSheet(
+                f"QPushButton {{ background:{st_ann['solid_bg']}; color:{st_ann['solid_fg']}; "
+                f"border:2px solid #0F172A; font-weight:700; padding:4px 12px; border-radius:4px; }}"
+                "QPushButton:hover { background:#B91C1C; }"
+            )
+            self.btn_scheduled_off.setText("排休日")
+            self.btn_scheduled_off.setStyleSheet(
+                f"QPushButton {{ background:{st_off['bg']}; color:#6D28D9; "
+                f"border:1px solid {st_off['border']}; font-weight:700; padding:4px 12px; border-radius:4px; }}"
+                f"QPushButton:hover {{ background:{st_off['solid_bg']}; color:#FFFFFF; }}"
+            )
+            self.leave_mode_banner.setText(
+                "🔴 目前選擇本月特休日期 — 點選日期格子即設為「特休」（特休優先；再點一次取消；點上方「排休日」切回預設）"
+            )
+            self.leave_mode_banner.setStyleSheet(
+                "background:#FEE2E2; color:#991B1B; border:2px solid #DC2626; "
+                "font-size:9pt; font-weight:700; padding:5px 10px; border-radius:4px;"
+            )
+        else:
+            self.btn_scheduled_off.setText("✓ 排休日")
+            self.btn_scheduled_off.setStyleSheet(
+                f"QPushButton {{ background:{st_off['solid_bg']}; color:{st_off['solid_fg']}; "
+                f"border:2px solid #0F172A; font-weight:700; padding:4px 12px; border-radius:4px; }}"
+                "QPushButton:hover { background:#6D28D9; }"
+            )
+            self.btn_annual_leave.setText("特休日")
+            self.btn_annual_leave.setStyleSheet(
+                f"QPushButton {{ background:{st_ann['bg']}; color:#B91C1C; "
+                f"border:1px solid {st_ann['border']}; font-weight:700; padding:4px 12px; border-radius:4px; }}"
+                f"QPushButton:hover {{ background:{st_ann['solid_bg']}; color:#FFFFFF; }}"
+            )
+            self.leave_mode_banner.setText(
+                "🟣 目前選擇本月排休日期 — 點擊空白日子自動填入「排休」，再點一次取消（要設特休請先點上方「特休日」）"
+            )
+            self.leave_mode_banner.setStyleSheet(
+                "background:#F3E8FF; color:#5B21B6; border:1px solid #D8B4FE; "
+                "font-size:8.8pt; font-weight:700; padding:5px 10px; border-radius:4px;"
+            )
+
+    def _update_leave_reminder_banner(self) -> None:
+        if not hasattr(self, "leave_reminder_banner"):
+            return
+        state = self.get_state()
+        asst = state.assistants.get(self._selected_assistant_name)
+        if asst is None or getattr(asst, "is_trainee", False):
+            self.leave_reminder_banner.setVisible(False)
+            return
+        c_idx = max(1, int(self._active_cycle or 1))
+        _done_wks, _total_wks, miss_wks = assistant_cycle_off_progress(state, asst, c_idx)
+        warn_style = (
+            "background:#FEF3C7; color:#92400E; border:1.5px solid #F59E0B; "
+            "font-size:8.8pt; font-weight:700; padding:5px 10px; border-radius:4px;"
+        )
+        if self._leave_override_reminder:
+            self.leave_reminder_banner.setText(self._leave_override_reminder)
+            self.leave_reminder_banner.setStyleSheet(warn_style)
+            self.leave_reminder_banner.setVisible(True)
+            return
+        if miss_wks:
+            wks_txt = "、".join(format_week_label(w, include_cycle=False) for w in miss_wks)
+            sel_wk = week_key_for_date(self._selected_date or f"{state.year:04d}-{state.month:02d}-01")
+            if sel_wk in miss_wks:
+                sel_lbl = format_week_label(sel_wk, include_cycle=False)
+                msg = f"⚠️ 提醒：{asst.name} 於 {sel_lbl} 還有一天排休沒有選（本週期尚缺 {len(miss_wks)} 週：{wks_txt}）"
+            else:
+                msg = f"⚠️ 提醒：{asst.name} 本週期尚有 {len(miss_wks)} 週各還有一天排休沒有選：{wks_txt}"
+            self.leave_reminder_banner.setText(msg)
+            self.leave_reminder_banner.setStyleSheet(warn_style)
+            self.leave_reminder_banner.setVisible(True)
+        else:
+            self.leave_reminder_banner.setVisible(False)
+
+    def _on_scheduled_off_btn_clicked(self) -> None:
+        if self.chk_batch_select.isChecked() or len(self._selected_dates) > 1:
+            self._apply_scheduled_off()
+            return
+        self._leave_override_reminder = ""
+        self.set_leave_click_mode("scheduled_off")
+        self._update_leave_reminder_banner()
+
+    def _on_annual_leave_btn_clicked(self) -> None:
+        if self.chk_batch_select.isChecked() or len(self._selected_dates) > 1:
+            self._apply_annual_leave()
+            return
+        self._leave_override_reminder = ""
+        next_mode = "scheduled_off" if self._leave_click_mode == "annual_leave" else "annual_leave"
+        self.set_leave_click_mode(next_mode)
+        self._update_leave_reminder_banner()
+
+    def _on_toggle_week_no_off(self, checked: bool) -> None:
+        state = self.get_state()
+        asst = state.assistants.get(self._selected_assistant_name)
+        if state.finalized:
+            self._render_weekly_summary_panel()
+            show_finalized_locked_info(self, "已定案鎖死", "本月班表已定案鎖死，無法變更不排休特例。")
+            return
+        if asst is None or getattr(asst, "is_trainee", False):
+            self._render_weekly_summary_panel()
+            return
+        date_str = self._selected_date or f"{state.year:04d}-{state.month:02d}-01"
+        c_idx = cycle_index_for_date(date_str)
+        if is_assistant_cycle_locked(state, asst.name, c_idx):
+            self._render_weekly_summary_panel()
+            if popups_enabled(self):
+                QtWidgets.QMessageBox.information(
+                    self, "本月排休已鎖定", f"{asst.name} 本週期排休已鎖定，請先解鎖再調整不排休特例。"
+                )
+            return
+        wk = week_key_for_date(date_str)
+        self._leave_override_reminder = ""
+        set_assistant_week_no_off(state, asst.name, wk, bool(checked))
+        self._refresh_assistant_combo()
+        self._sync_week_lock_controls()
+        self._render_leave_calendar()
+        self._render_weekly_summary_panel()
+        self._notify_leave_changed()
+
+    def _on_save_default_leave_template(self) -> None:
+        if self.on_save_default_leave_template is None:
+            return
+        c_idx = max(1, int(self._active_cycle or 1))
+        cs, ce = cycle_date_range(c_idx)
+        _path, count = self.on_save_default_leave_template(c_idx)
+        if popups_enabled(self):
+            QtWidgets.QMessageBox.information(
+                self,
+                "已更新預設排假範本",
+                f"已將第 {c_idx} 週期（{cs.month}/{cs.day}–{ce.month}/{ce.day}，共 {count} 筆排假／特例）存為預設排假範本。\n"
+                "往後建立新月份或切換新週期時將自動帶入。",
+            )
+
+    def _on_apply_default_leave_template(self) -> None:
+        state = self.get_state()
+        if state.finalized:
+            show_finalized_locked_info(self, "已定案鎖死", "本月班表已定案鎖死，無法帶入預設排假。")
+            return
+        if self.on_apply_default_leave_template is None:
+            return
+        c_idx = max(1, int(self._active_cycle or 1))
+        cs, ce = cycle_date_range(c_idx)
+        applied = self.on_apply_default_leave_template(c_idx)
+        if applied <= 0 and popups_enabled(self):
+            QtWidgets.QMessageBox.information(
+                self,
+                "尚無預設排假範本",
+                "目前尚未儲存預設排假範本，或本週期全員已鎖定。\n請先在已設定好排假的週期點擊「📌 存為預設排假範本」。",
+            )
+            return
+        self._leave_override_reminder = ""
+        self._refresh_assistant_combo()
+        self._sync_week_lock_controls()
+        self._render_leave_calendar()
+        self._render_weekly_summary_panel()
+        if popups_enabled(self):
+            QtWidgets.QMessageBox.information(
+                self,
+                "已帶入預設排假範本",
+                f"已為第 {c_idx} 週期（{cs.month}/{cs.day}–{ce.month}/{ce.day}）帶入 {applied} 筆預設排假／特例（已鎖定助理保留原狀）。",
+            )
+
+    def _on_leave_cell_clicked(self, date_str: str, modifiers: object = None) -> None:
+        is_ctrl = False
+        if modifiers is not None:
+            try:
+                is_ctrl = bool(modifiers & QtCore.Qt.KeyboardModifier.ControlModifier)
+            except Exception:
+                is_ctrl = False
+
+        if self.chk_batch_select.isChecked() or is_ctrl:
+            if date_str in self._selected_dates:
+                if len(self._selected_dates) > 1:
+                    self._selected_dates.remove(date_str)
+            else:
+                self._selected_dates = sorted(set(self._selected_dates) | {date_str})
+            changed = date_str != self._selected_date
+            self._selected_date = date_str
+            self._active_cycle = cycle_index_for_date(date_str)
+            self._update_header_badges()
+            self._update_batch_count_label()
+            self._sync_week_lock_controls()
+            self._render_leave_calendar()
+            self._render_weekly_summary_panel()
+            if changed:
+                self.selected_date_changed.emit(date_str)
+        else:
+            self._selected_dates = [date_str]
+            self._update_batch_count_label()
+            self.set_selected_date(date_str)
+            if dt.date.fromisoformat(date_str).weekday() == 6:
+                return
+            if self._leave_click_mode == "annual_leave":
+                self._apply_annual_leave()
+            else:
+                self._apply_scheduled_off()
+
+    def _refresh_selected_highlights(self) -> None:
+        state = self.get_state()
+        result = self.get_result()
+        gap_dates: dict[str, int] = {}
+        if result is not None:
+            for g in result.gaps:
+                gap_dates[g.date] = gap_dates.get(g.date, 0) + 1
+        for d in self._doctor_cells:
+            self._style_doc_cell_frame(d, state, gap_dates.get(d, 0))
+        self._render_leave_calendar()
+
+    def _target_dates_for_action(self) -> list[str]:
+        if self._selected_dates:
+            return list(self._selected_dates)
+        if self._selected_date:
+            return [self._selected_date]
+        return []
+
     def _notify_leave_changed(self) -> None:
         if self.on_leave_changed is not None:
             self.on_leave_changed()
         else:
             self.on_state_changed(False)
 
-    def select_assistant(self, name: str) -> None:
-        state = self.get_state()
-        if name in state.assistants:
-            self._selected_assistant_name = name
-            self._refresh_assistant_controls()
-            self._render_leave_calendar()
-            self._refresh_leave_table()
-
-    def _on_assistant_selected(self, idx: int) -> None:
-        if idx < 0:
-            return
-        name = self.assistant_cb.itemData(idx)
-        if name:
-            self.select_assistant(name)
-
-    def _refresh_assistant_controls(self) -> None:
-        state = self.get_state()
-        active_list = state.active_assistants()
-        active_names = [a.name for a in active_list]
-
-        self.assistant_cb.blockSignals(True)
-        self.assistant_cb.clear()
-        for a in active_list:
-            self.assistant_cb.addItem(f"{'🔒' if a.leave_locked else '🔓'} {a.name}", a.name)
-        if self._selected_assistant_name in active_names:
-            self.assistant_cb.setCurrentIndex(active_names.index(self._selected_assistant_name))
-        self.assistant_cb.blockSignals(False)
-
-        with_leave = {u.assistant_name for u in state.unavailabilities}
-        cur = state.assistants.get(self._selected_assistant_name)
-        if cur is not None:
-            self.lock_switch.blockSignals(True)
-            self.lock_switch.setChecked(cur.leave_locked)
-            self.lock_switch.set_on_color(COLORS["danger"] if cur.name in with_leave else COLORS["success"])
-            self.lock_switch.blockSignals(False)
-            self.leave_cal_title.setText(f"📅 {cur.name} — {state.month} 月預約休假月曆（點選切換）")
-            self.locked_banner.setVisible(cur.leave_locked)
-
-        locked_cnt = sum(1 for a in active_list if a.leave_locked)
-        total_cnt = len(active_list)
-        self.lock_progress_lbl.setText(f"休假已鎖定：{locked_cnt} / {total_cnt} 位")
-
-        if total_cnt > 0 and locked_cnt == total_cnt:
-            self.optimize_btn.setText("🚀 全員已鎖定！一鍵啟動排班優化")
-            self.optimize_btn.setObjectName("SuccessBtn")
-        else:
-            self.optimize_btn.setText("🚀 一鍵啟動排班優化（可隨時試排）")
-            self.optimize_btn.setObjectName("PrimaryBtn")
-        self.optimize_btn.style().unpolish(self.optimize_btn)
-        self.optimize_btn.style().polish(self.optimize_btn)
-
-        # In-place 3-state chip updates (or build once if active set changed)
-        if set(self._assistant_chips.keys()) != set(active_names):
-            clear_layout(self.chips_grid)
-            self._assistant_chips.clear()
-            for idx, a in enumerate(active_list):
-                btn = QtWidgets.QPushButton()
-                btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-                btn.clicked.connect(lambda _c=False, n=a.name: self.select_assistant(n))
-                self.chips_grid.addWidget(btn, idx // 6, idx % 6)
-                self._assistant_chips[a.name] = btn
-
-        for a in active_list:
-            btn = self._assistant_chips[a.name]
-            is_sel = a.name == self._selected_assistant_name
-            if not a.leave_locked:
-                bg, fg, bdr = "#E5E7EB", "#64748B", "#CBD5E1"
-            elif a.name in with_leave:
-                bg, fg, bdr = "#FEE2E2", "#DC2626", "#EF4444"
-            else:
-                bg, fg, bdr = "#D1FAE5", "#047857", "#10B981"
-            border_css = f"2px solid {COLORS['primary']}" if is_sel else f"1px solid {bdr}"
-            btn.setText(f"{'🔒' if a.leave_locked else '🔓'}{a.name}")
-            btn.setStyleSheet(
-                f"QPushButton {{ background:{bg}; color:{fg}; border:{border_css}; "
-                "font-size:8pt; font-weight:700; padding:2px 3px; border-radius:3px; }}"
-            )
-
-    def _on_lock_switch_toggled(self, checked: bool) -> None:
+    def _apply_scheduled_off(self) -> bool:
+        """Apply or toggle purple 排休 on selected date(s), enforcing 特休優先 on same-day collisions."""
+        self._last_leave_action_message = ""
+        self._leave_override_reminder = ""
         state = self.get_state()
         if state.finalized:
-            self._refresh_assistant_controls()
-            return
+            self._last_leave_action_message = "本月班表已定案鎖死，無法修改排休。"
+            show_finalized_locked_info(self, "已定案鎖死", self._last_leave_action_message)
+            return False
         asst = state.assistants.get(self._selected_assistant_name)
-        if asst is None:
-            return
-        asst.leave_locked = bool(checked)
-        self._refresh_assistant_controls()
-        self._render_leave_calendar()
-        self._notify_leave_changed()
-
-    def _set_all_locks(self, locked: bool) -> None:
-        state = self.get_state()
-        if state.finalized:
-            show_finalized_locked_info(self, "已定案鎖死", "本月班表已定案鎖死，無法調整休假鎖定。")
-            return
-        for a in state.active_assistants():
-            a.leave_locked = bool(locked)
-        self._refresh_assistant_controls()
-        self._render_leave_calendar()
-        self._notify_leave_changed()
-
-    def _on_scope_changed(self) -> None:
-        self.custom_time_w.setVisible(self._current_scope() == "CUSTOM")
-
-    def _current_scope(self) -> str:
-        for val, rb in self.scope_radios.items():
-            if rb.isChecked():
-                return val
-        return "ALL_DAY"
-
-    def _scope_times(self, scope: str) -> tuple[str, str]:
-        if scope == "ALL_DAY":
-            return ("00:00", "23:59")
-        if scope in DEFAULT_PERIOD_TIMES:
-            return DEFAULT_PERIOD_TIMES[scope]
-        s = self.custom_start_edit.text().strip()
-        e = self.custom_end_edit.text().strip()
-        if hhmm_to_min(e) <= hhmm_to_min(s):
-            raise ValueError("結束時間必須晚於開始時間")
-        return (s, e)
-
-    def toggle_leave_date(self, date_str: str) -> bool:
-        """Toggle leave on one date; updates ONLY that cell + chips + table (zero top-calendar refresh!)."""
-        state = self.get_state()
-        if state.finalized:
-            return False
-        name = self._selected_assistant_name
-        asst = state.assistants.get(name)
-        if asst is None or asst.leave_locked:
+        targets = self._target_dates_for_action()
+        if asst is None or not targets:
             return False
 
-        scope = self._current_scope()
-        existing = [u for u in state.unavailabilities if u.assistant_name == name and u.date == date_str]
-        if existing:
-            same = [u for u in existing if u.scope == scope]
-            if same or scope == "ALL_DAY":
-                state.unavailabilities = [
-                    u for u in state.unavailabilities if not (u.assistant_name == name and u.date == date_str)
-                ]
-            else:
-                try:
-                    st_t, en_t = self._scope_times(scope)
-                except Exception as exc:
-                    QtWidgets.QMessageBox.critical(self, "自訂時間錯誤", str(exc))
-                    return False
-                state.unavailabilities = [
-                    u for u in state.unavailabilities
-                    if not (u.assistant_name == name and u.date == date_str and u.scope == "ALL_DAY")
-                ]
-                state.unavailabilities.append(
-                    Unavailability(
-                        id=f"u_{uuid.uuid4().hex[:8]}",
-                        assistant_name=name,
-                        date=date_str,
-                        scope=scope,
-                        start_time=st_t,
-                        end_time=en_t,
-                        is_test_preset=False,
-                        note="月曆點選預約",
-                    )
-                )
-        else:
-            try:
-                st_t, en_t = self._scope_times(scope)
-            except Exception as exc:
-                QtWidgets.QMessageBox.critical(self, "自訂時間錯誤", str(exc))
-                return False
-            state.unavailabilities.append(
-                Unavailability(
-                    id=f"u_{uuid.uuid4().hex[:8]}",
-                    assistant_name=name,
-                    date=date_str,
-                    scope=scope,
-                    start_time=st_t,
-                    end_time=en_t,
-                    is_test_preset=False,
-                    note="月曆點選預約",
-                )
+        # Pre-validate ALL targets atomically before mutating state
+        sunday_hits = [d for d in targets if dt.date.fromisoformat(d).weekday() == 6]
+        if sunday_hits:
+            self._last_leave_action_message = (
+                f"週日（{', '.join(sunday_hits)}）為診所固定休診日，請改選週一至週六作為排休日。"
             )
+            if popups_enabled(self):
+                QtWidgets.QMessageBox.warning(self, "無法設為排休日", self._last_leave_action_message)
+            return False
 
-        day_leaves = [u for u in state.unavailabilities if u.assistant_name == name and u.date == date_str]
-        self._render_single_leave_cell(date_str, day_leaves, bool(asst.leave_locked))
-        self._refresh_assistant_controls()
-        self._refresh_leave_table()
+        locked_hits = [
+            d
+            for d in targets
+            if is_assistant_cycle_locked(state, asst.name, cycle_index_for_date(d))
+        ]
+        if locked_hits:
+            self._last_leave_action_message = (
+                f"{asst.name} 於本週期（四週）的排休已鎖定，請先解鎖該助理本月排休後再修改。"
+            )
+            if popups_enabled(self):
+                QtWidgets.QMessageBox.information(self, "本月排休已鎖定", self._last_leave_action_message)
+            return False
+
+        # 特休優先: existing 特休 on a target date keeps red 特休 and is NOT overwritten by 排休
+        annual_hits = [d for d in targets if d in asst.annual_leave_dates]
+        if annual_hits:
+            missing_wk_labels = sorted(
+                {
+                    format_week_label(week_key_for_date(d), include_cycle=False)
+                    for d in annual_hits
+                    if not any(
+                        week_key_for_date(od) == week_key_for_date(d)
+                        for od in asst.scheduled_off_dates
+                    )
+                }
+            )
+            if missing_wk_labels:
+                msg = (
+                    f"⚠️ 特休優先：{', '.join(annual_hits)} 已設為「特休」（維持紅格，不覆蓋為排休），"
+                    f"{'、'.join(missing_wk_labels)} 還有一天排休沒有選，請改選該週其他日期！"
+                    "（若要取消特休，請先點「特休日」再點一次該日）"
+                )
+            else:
+                msg = (
+                    f"⚠️ 特休優先：{', '.join(annual_hits)} 已設為「特休」（維持紅格，不覆蓋為排休；"
+                    "若要取消特休，請先點「特休日」再點一次該日）。"
+                )
+            self._last_leave_action_message = msg
+            self._leave_override_reminder = msg
+            self._update_leave_reminder_banner()
+            return False
+
+        all_already = all(d in asst.scheduled_off_dates for d in targets)
+        if all_already:
+            for d in targets:
+                set_assistant_scheduled_off(asst, d, False)
+            self._refresh_assistant_combo()
+            self._sync_week_lock_controls()
+            self._render_leave_calendar()
+            self._render_weekly_summary_panel()
+            self._notify_leave_changed()
+            return True
+
+        # Reject selecting >1 date within the SAME Sun-Sat week in one batch
+        by_week: dict[str, list[str]] = {}
+        for d in targets:
+            by_week.setdefault(week_key_for_date(d), []).append(d)
+        multi_weeks = {wk: ds for wk, ds in by_week.items() if len(ds) > 1}
+        if multi_weeks:
+            desc = "；".join(f"{format_week_label(wk)}（{', '.join(ds)}）" for wk, ds in sorted(multi_weeks.items()))
+            self._last_leave_action_message = (
+                f"每人每週僅能選 1 天排休，同一週不可同時選取多日：{desc}。"
+            )
+            if popups_enabled(self):
+                QtWidgets.QMessageBox.warning(self, "每週限選 1 天排休", self._last_leave_action_message)
+            return False
+
+        # Detect explicit replacements (existing other 排休 in same week)
+        week_replacements: list[tuple[str, list[str], str]] = []
+        for wk, ds in sorted(by_week.items()):
+            new_d = ds[0]
+            existing_other = [
+                ed for ed in asst.scheduled_off_dates if week_key_for_date(ed) == wk and ed != new_d
+            ]
+            if existing_other:
+                week_replacements.append((wk, existing_other, new_d))
+
+        if week_replacements and popups_enabled(self):
+            lines: list[str] = []
+            for _wk, old_ds, new_d in week_replacements:
+                lines.append(
+                    f"• 該週已有排休 {', '.join(old_ds)}，每人每週限選 1 天排休，是否改為 {new_d}？"
+                )
+            ans = QtWidgets.QMessageBox.question(
+                self,
+                "確認更換排休日",
+                "\n".join(lines),
+                QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.Cancel,
+                QtWidgets.QMessageBox.StandardButton.Cancel,
+            )
+            if ans != QtWidgets.QMessageBox.StandardButton.Yes:
+                self._last_leave_action_message = "已取消變更排休日。"
+                return False
+
+        # Apply atomically (ensuring strictly <= 1 排休 per week & clearing no-off override on that week)
+        for wk, old_ds, _new_d in week_replacements:
+            for old_d in old_ds:
+                set_assistant_scheduled_off(asst, old_d, False)
+        for d in targets:
+            set_assistant_week_no_off(state, asst.name, week_key_for_date(d), False)
+            set_assistant_scheduled_off(asst, d, True)
+
+        self._refresh_assistant_combo()
+        self._sync_week_lock_controls()
+        self._render_leave_calendar()
+        self._render_weekly_summary_panel()
         self._notify_leave_changed()
         return True
 
-    def _render_single_leave_cell(self, date_str: str, day_leaves: list[Unavailability], is_locked: bool) -> None:
-        cell = self._leave_cells.get(date_str)
-        if cell is None:
-            return
+    def _apply_annual_leave(self) -> bool:
+        """Apply or toggle red 特休 on selected date(s); 特休優先 replaces unlocked 排休 & reminds missing week off."""
+        self._last_leave_action_message = ""
+        self._leave_override_reminder = ""
         state = self.get_state()
-        hol_name = state.holiday_dates.get(date_str, "")
-        d_lbl, b_lbl = self._leave_cell_labels[date_str]
-        cell.setCursor(QtCore.Qt.CursorShape.ArrowCursor if is_locked else QtCore.Qt.CursorShape.PointingHandCursor)
-        if hol_name:
-            cell.setToolTip(f"🎌 國定假日：{hol_name}（該週上限 {state.holiday_weekly_clinic_cap} 診）")
-        else:
-            cell.setToolTip("")
+        if state.finalized:
+            self._last_leave_action_message = "本月班表已定案鎖死，無法修改特休。"
+            show_finalized_locked_info(self, "已定案鎖死", self._last_leave_action_message)
+            return False
+        asst = state.assistants.get(self._selected_assistant_name)
+        targets = self._target_dates_for_action()
+        if asst is None or not targets:
+            return False
 
-        if day_leaves:
-            st = LEAVE_SCOPE_STYLES.get(day_leaves[0].scope, LEAVE_SCOPE_STYLES["ALL_DAY"])
-            bg = "#FEE2E2" if is_locked else st["bg"]
-            fg = "#991B1B" if is_locked else st["fg"]
-            bdr = "#DC2626" if hol_name else ("#FCA5A5" if is_locked else st["border"])
-            labels = [LEAVE_SCOPE_STYLES.get(u.scope, {"badge": u.scope})["badge"] for u in day_leaves]
-            cell.setStyleSheet(f"QFrame {{ background:{bg}; border:1px solid {bdr}; }}")
-            d_fg = "#DC2626" if hol_name else fg
-            d_lbl.setStyleSheet(f"color:{d_fg}; font-size:8pt; font-weight:700; border:none; background:transparent;")
-            prefix = f"🎌" if hol_name else ""
-            b_lbl.setText(f"{prefix}✓{'+'.join(labels)}")
-            b_lbl.setStyleSheet(f"color:{fg}; font-size:7.5pt; font-weight:700; border:none; background:transparent;")
-            b_lbl.setVisible(True)
-        elif hol_name:
-            bg = "#FEE2E2" if not is_locked else "#FFF1F2"
-            cell.setStyleSheet(f"QFrame {{ background:{bg}; border:1px solid #FCA5A5; }}")
-            d_lbl.setStyleSheet("color:#B91C1C; font-size:8.5pt; font-weight:700; border:none; background:transparent;")
-            b_lbl.setText(f"🎌{hol_name[:3]}")
-            b_lbl.setStyleSheet("color:#DC2626; font-size:7pt; font-weight:700; border:none; background:transparent;")
-            b_lbl.setVisible(True)
+        all_already = all(d in asst.annual_leave_dates for d in targets)
+        if all_already:
+            for d in targets:
+                set_assistant_annual_leave(asst, d, False)
+            self._refresh_assistant_combo()
+            self._sync_week_lock_controls()
+            self._render_leave_calendar()
+            self._render_weekly_summary_panel()
+            self._notify_leave_changed()
+            return True
+
+        # Atomic batch pre-validation BEFORE mutating ANY date
+        closed_hits = [
+            d
+            for d in targets
+            if dt.date.fromisoformat(d).weekday() == 6
+            or date_data_status(state, d) in ("sunday_closed", "confirmed_closed")
+        ]
+        if closed_hits:
+            self._last_leave_action_message = (
+                f"特休不可設在週日固定休或已確認休診日（{', '.join(closed_hits)}），整批操作已取消。"
+            )
+            if popups_enabled(self):
+                QtWidgets.QMessageBox.warning(self, "無法設為特休日", self._last_leave_action_message)
+            return False
+
+        locked_off_hits = [
+            d
+            for d in targets
+            if is_assistant_cycle_locked(state, asst.name, cycle_index_for_date(d))
+            and d in asst.scheduled_off_dates
+        ]
+        if locked_off_hits:
+            self._last_leave_action_message = (
+                f"以下日期在已鎖定週期（四週）中已標記為「排休」：{', '.join(locked_off_hits)}。\n"
+                "為避免同日重疊排休與特休，請先解鎖該助理本月排休後再改為特休，整批操作已取消。"
+            )
+            if popups_enabled(self):
+                QtWidgets.QMessageBox.warning(self, "本月排休已鎖定衝突", self._last_leave_action_message)
+            return False
+
+        unlocked_off_hits = [
+            d
+            for d in targets
+            if (not is_assistant_cycle_locked(state, asst.name, cycle_index_for_date(d)))
+            and d in asst.scheduled_off_dates
+        ]
+
+        # All checks passed -> apply atomically (特休優先 clears unlocked same-day 排休)
+        for d in targets:
+            if d in asst.scheduled_off_dates:
+                set_assistant_scheduled_off(asst, d, False)
+            set_assistant_annual_leave(asst, d, True)
+
+        if unlocked_off_hits:
+            wk_labels = sorted(
+                {format_week_label(week_key_for_date(d), include_cycle=False) for d in unlocked_off_hits}
+            )
+            msg = (
+                f"⚠️ 特休優先：{', '.join(unlocked_off_hits)} 已改為「特休」（格子變紅，原排休已取消）— "
+                f"{'、'.join(wk_labels)} 還有一天排休沒有選，請另選該週其他日期為排休！"
+            )
+            self._last_leave_action_message = msg
+            self._leave_override_reminder = msg
+
+        self._refresh_assistant_combo()
+        self._sync_week_lock_controls()
+        self._render_leave_calendar()
+        self._render_weekly_summary_panel()
+        self._notify_leave_changed()
+        return True
+
+    def _clear_selected_dates_leave(self) -> bool:
+        """Clear 排休 & 特休 on selected date(s) for current assistant."""
+        state = self.get_state()
+        if state.finalized:
+            show_finalized_locked_info(self, "已定案鎖死", "本月班表已定案鎖死，無法清除假別。")
+            return False
+        asst = state.assistants.get(self._selected_assistant_name)
+        targets = self._target_dates_for_action()
+        if asst is None or not targets:
+            return False
+
+        blocked_locked = False
+        for d in targets:
+            if d in asst.scheduled_off_dates:
+                if is_assistant_cycle_locked(state, asst.name, cycle_index_for_date(d)):
+                    blocked_locked = True
+                else:
+                    set_assistant_scheduled_off(asst, d, False)
+            set_assistant_annual_leave(asst, d, False)
+
+        if blocked_locked and popups_enabled(self):
+            QtWidgets.QMessageBox.information(
+                self,
+                "部分排休已鎖定",
+                "已鎖定週期（四週）的排休須先解鎖才可清除；特休已清除。",
+            )
+
+        self._refresh_assistant_combo()
+        self._sync_week_lock_controls()
+        self._render_leave_calendar()
+        self._render_weekly_summary_panel()
+        self._notify_leave_changed()
+        return True
+
+    def _sync_week_lock_controls(self) -> None:
+        state = self.get_state()
+        c_idx = max(1, int(self._active_cycle or 1))
+        asst = state.assistants.get(self._selected_assistant_name)
+        asst_locked = bool(asst is not None and is_assistant_cycle_locked(state, asst.name, c_idx))
+        if asst is not None:
+            done_wks, total_wks, miss_wks = assistant_cycle_off_progress(state, asst, c_idx)
         else:
-            bg = "#F8FAFC" if is_locked else COLORS["surface"]
-            fg = COLORS["text_subtle"] if is_locked else COLORS["text"]
-            cell.setStyleSheet(f"QFrame {{ background:{bg}; border:none; }}")
-            d_lbl.setStyleSheet(f"color:{fg}; font-size:8.5pt; border:none; background:transparent;")
-            b_lbl.setVisible(False)
+            done_wks, total_wks, miss_wks = (0, 4, [])
+
+        reg_assts = [a for a in state.active_assistants() if not getattr(a, "is_trainee", False)]
+        team_locked = sum(1 for a in reg_assts if is_assistant_cycle_locked(state, a.name, c_idx))
+        can_lock = (not state.finalized) and (asst is not None) and (asst_locked or done_wks >= total_wks)
+
+        self.lock_switch.blockSignals(True)
+        self.lock_switch.setChecked(asst_locked)
+        self.lock_switch.setEnabled(can_lock)
+        self.lock_switch.blockSignals(False)
+
+        self.btn_lock_week.setEnabled(can_lock)
+        if asst_locked:
+            self.btn_lock_week.setText(f"🔓 解鎖本週期排休（{asst.name if asst else ''}已鎖）")
+            self.btn_lock_week.setStyleSheet(
+                f"QPushButton {{ background:{COLORS['locked_bg']}; color:#C2410C; "
+                f"border:1px solid {COLORS['locked_border']}; font-weight:700; padding:4px 10px; border-radius:4px; }}"
+            )
+            self.btn_lock_week.setToolTip(f"點擊解鎖 {asst.name if asst else ''} 於第 {c_idx} 週期（四週）的排休設定")
+        else:
+            self.btn_lock_week.setText(f"🔒 鎖定本週期排休（{done_wks}/{total_wks}）")
+            self.btn_lock_week.setStyleSheet("")
+            if done_wks >= total_wks:
+                self.btn_lock_week.setToolTip(f"已選滿 {total_wks} 個排休，點擊鎖定 {asst.name if asst else ''} 本週期排休")
+            else:
+                miss_txt = "、".join(format_week_label(w, include_cycle=False) for w in miss_wks)
+                self.btn_lock_week.setToolTip(f"須先選滿本週期 {total_wks} 個排休才可鎖定（尚缺：{miss_txt}）")
+
+        if reg_assts and team_locked == len(reg_assts):
+            self.cycle_lock_progress_lbl.setText(f"✔ 全員已鎖 {team_locked}/{len(reg_assts)}")
+            self.cycle_lock_progress_lbl.setStyleSheet("font-size:8.2pt; font-weight:700; color:#047857;")
+        else:
+            self.cycle_lock_progress_lbl.setText(f"全員已鎖 {team_locked}/{len(reg_assts)}")
+            self.cycle_lock_progress_lbl.setStyleSheet("font-size:8.2pt; font-weight:700; color:#475569;")
+
+    def _set_selected_week_locked(self, locked: bool) -> None:
+        state = self.get_state()
+        asst = state.assistants.get(self._selected_assistant_name)
+        c_idx = max(1, int(self._active_cycle or 1))
+        if state.finalized or asst is None:
+            self._sync_week_lock_controls()
+            return
+        if locked and not is_assistant_cycle_locked(state, asst.name, c_idx):
+            done_wks, total_wks, miss_wks = assistant_cycle_off_progress(state, asst, c_idx)
+            if done_wks < total_wks:
+                miss_txt = "、".join(format_week_label(w, include_cycle=False) for w in miss_wks)
+                self._last_leave_action_message = (
+                    f"{asst.name} 於第 {c_idx} 週期僅選了 {done_wks}/{total_wks} 個排休，須選滿 4 個排休才可鎖定（尚缺：{miss_txt}）。"
+                )
+                self._sync_week_lock_controls()
+                if popups_enabled(self):
+                    QtWidgets.QMessageBox.warning(self, "尚未選滿四個排休", self._last_leave_action_message)
+                return
+
+        set_assistant_cycle_locked(state, asst.name, c_idx, bool(locked))
+        self._refresh_assistant_combo()
+        self._sync_week_lock_controls()
+        self._render_leave_calendar()
+        self._render_weekly_summary_panel()
+        self._notify_leave_changed()
+
+    def _toggle_selected_week_lock(self) -> None:
+        state = self.get_state()
+        asst = state.assistants.get(self._selected_assistant_name)
+        if asst is None:
+            return
+        c_idx = max(1, int(self._active_cycle or 1))
+        self._set_selected_week_locked(not is_assistant_cycle_locked(state, asst.name, c_idx))
+
+    def _on_lock_switch_toggled(self, checked: bool) -> None:
+        self._set_selected_week_locked(bool(checked))
+
+    def _on_load_demo_leave(self) -> None:
+        state = self.get_state()
+        if state.finalized:
+            show_finalized_locked_info(self)
+            return
+        load_demo_leave_data(state, weeks_in_cycle(self._active_cycle))
+        self._update_header_badges()
+        self._refresh_assistant_combo()
+        self._sync_week_lock_controls()
+        self._render_leave_calendar()
+        self._render_weekly_summary_panel()
+        self._notify_leave_changed()
+
+    def _on_clear_demo_leave(self) -> None:
+        state = self.get_state()
+        if state.finalized:
+            show_finalized_locked_info(self)
+            return
+        clear_demo_leave_data(state, weeks_in_cycle(self._active_cycle))
+        self._update_header_badges()
+        self._refresh_assistant_combo()
+        self._sync_week_lock_controls()
+        self._render_leave_calendar()
+        self._render_weekly_summary_panel()
+        self._notify_leave_changed()
 
     def _render_leave_calendar(self) -> None:
         state = self.get_state()
-        name = self._selected_assistant_name
-        asst = state.assistants.get(name)
-        is_locked = bool(asst.leave_locked) if asst else False
-        by_date: dict[str, list[Unavailability]] = {}
-        for u in state.unavailabilities:
-            if u.assistant_name == name:
-                by_date.setdefault(u.date, []).append(u)
-        for date_str in self._leave_cells:
-            self._render_single_leave_cell(date_str, by_date.get(date_str, []), is_locked)
-
-    def _refresh_leave_table(self) -> None:
-        state = self.get_state()
-        name = self._selected_assistant_name
-        items = sorted(
-            [u for u in state.unavailabilities if u.assistant_name == name],
-            key=lambda u: (u.date, u.start_time),
+        sync_national_holidays(state)
+        asst = state.assistants.get(self._selected_assistant_name)
+        sched_set = set(asst.scheduled_off_dates) if asst else set()
+        annual_set = set(asst.annual_leave_dates) if asst else set()
+        hol_set = set(state.national_holidays)
+        sel_set = set(self._selected_dates) | ({self._selected_date} if self._selected_date else set())
+        st_off = LEAVE_CATEGORY_STYLES["scheduled_off"]
+        st_ann = LEAVE_CATEGORY_STYLES["annual_leave"]
+        asst_cyc_locked = bool(
+            asst is not None and is_assistant_cycle_locked(state, asst.name, max(1, int(self._active_cycle or 1)))
         )
-        self.leave_list_lbl.setText(f"{name} 已登記休假（共 {len(items)} 筆）")
-        self.leave_table.setRowCount(len(items))
-        for r, u in enumerate(items):
-            sc = LEAVE_SCOPE_STYLES.get(u.scope, {"short": u.scope})["short"]
-            t_txt = "全天" if u.scope == "ALL_DAY" else f"{u.start_time}–{u.end_time}"
-            it0 = QtWidgets.QTableWidgetItem(format_short_date(u.date))
-            it0.setData(QtCore.Qt.ItemDataRole.UserRole, u.id)
-            it0.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-            it1 = QtWidgets.QTableWidgetItem(sc)
-            it1.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-            it2 = QtWidgets.QTableWidgetItem(t_txt)
-            it2.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-            self.leave_table.setItem(r, 0, it0)
-            self.leave_table.setItem(r, 1, it1)
-            self.leave_table.setItem(r, 2, it2)
 
-    def _selected_leave_id(self) -> Optional[str]:
-        row = self.leave_table.currentRow()
-        if row < 0:
-            return None
-        it = self.leave_table.item(row, 0)
-        return it.data(QtCore.Qt.ItemDataRole.UserRole) if it else None
+        for date_str, cell in self._leave_cells.items():
+            d_obj = dt.date.fromisoformat(date_str)
+            is_sun = d_obj.weekday() == 6
+            is_sel = date_str in sel_set
+            is_primary = date_str == self._selected_date
+            wk_locked = asst_cyc_locked
 
-    def _clear_current_assistant_leaves(self) -> None:
+            has_off = date_str in sched_set
+            has_ann = date_str in annual_set
+            is_hol = date_str in hol_set
+            hol_name = state.holiday_dates.get(date_str, "")
+
+            wmap = self._leave_cell_widgets[date_str]
+            d_lbl = wmap["date_lbl"]
+            lock_lbl = wmap["lock_lbl"]
+            hol_lbl = wmap["hol_lbl"]
+            badge_lbl = wmap["badge_lbl"]
+
+            # Lock indicator
+            if wk_locked and not is_sun:
+                lock_lbl.setText("已鎖定")
+                lock_lbl.setStyleSheet(
+                    f"font-size:7pt; font-weight:700; color:#C2410C; background:{COLORS['locked_bg']}; "
+                    f"border:1px solid {COLORS['locked_border']}; border-radius:2px; padding:0px 3px;"
+                )
+                lock_lbl.setVisible(True)
+            else:
+                lock_lbl.setVisible(False)
+
+            # National holiday label
+            if is_hol:
+                hol_disp = short_holiday_label(hol_name)
+                short_h = "國定假日" + (f"·{hol_disp}" if hol_disp and hol_disp != "國定假日" else "")
+                hol_lbl.setText(short_h)
+                hol_lbl.setStyleSheet(
+                    "font-size:7pt; font-weight:700; color:#B91C1C; background:#FEF2F2; "
+                    "border:1px solid #FCA5A5; border-radius:2px; padding:0px 3px;"
+                )
+                hol_lbl.setVisible(True)
+            else:
+                hol_lbl.setVisible(False)
+
+            # Cell styling & leave badge (no cross-month gray distinction)
+            if is_sun:
+                bg = "#F1F5F9"
+                d_fg = COLORS["primary"] if is_sel else "#64748B"
+                badge_lbl.setText("🔒 固定休")
+                badge_lbl.setStyleSheet(
+                    "font-size:7.5pt; font-weight:700; color:#64748B; background:#E2E8F0; "
+                    "border-radius:3px; padding:1px 4px; border:none;"
+                )
+                badge_lbl.setVisible(True)
+                if has_off or has_ann:
+                    badge_lbl.setText("固定休 ⚠待確認")
+                    badge_lbl.setStyleSheet(
+                        f"font-size:7pt; font-weight:700; color:#991B1B; background:{COLORS['danger_soft']}; "
+                        "border-radius:3px; padding:1px 3px; border:none;"
+                    )
+            elif has_off and has_ann:
+                bg = "#FEF2F2"
+                d_fg = "#991B1B"
+                badge_lbl.setText("⚠ 排休+特休")
+                badge_lbl.setStyleSheet(
+                    "font-size:7.5pt; font-weight:700; color:#FFFFFF; background:#B91C1C; "
+                    "border-radius:3px; padding:2px 4px; border:none;"
+                )
+                badge_lbl.setVisible(True)
+            elif has_ann:
+                bg = st_ann["bg"]
+                d_fg = st_ann["fg"]
+                badge_lbl.setText("特休")
+                badge_lbl.setStyleSheet(
+                    f"font-size:8pt; font-weight:700; color:{st_ann['solid_fg']}; background:{st_ann['solid_bg']}; "
+                    "border-radius:3px; padding:2px 6px; border:none;"
+                )
+                badge_lbl.setVisible(True)
+            elif has_off:
+                bg = st_off["bg"]
+                d_fg = st_off["fg"]
+                badge_lbl.setText("排休 🔒" if wk_locked else "排休")
+                badge_lbl.setStyleSheet(
+                    f"font-size:8pt; font-weight:700; color:{st_off['solid_fg']}; background:{st_off['solid_bg']}; "
+                    "border-radius:3px; padding:2px 6px; border:none;"
+                )
+                badge_lbl.setVisible(True)
+            else:
+                bg = COLORS["today_bg"] if is_sel else COLORS["surface"]
+                d_fg = COLORS["primary"] if is_sel else COLORS["text"]
+                badge_lbl.setVisible(False)
+
+            if is_primary:
+                bdr = f"2px solid {COLORS['primary']}"
+            elif is_sel:
+                bdr = "2px dashed #3B82F6"
+            elif has_ann:
+                bdr = f"1px solid {st_ann['border']}"
+            elif has_off:
+                bdr = f"1px solid {st_off['border']}"
+            else:
+                bdr = "none"
+
+            if is_sun:
+                cell.setStyleSheet(f"QFrame#LeaveCell {{ background:{bg}; border:{bdr}; }}")
+                cell.setToolTip("🔒 週日整天固定休診（已鎖定）")
+            elif self._leave_click_mode == "annual_leave":
+                cell.setStyleSheet(
+                    f"QFrame#LeaveCell {{ background:{bg}; border:{bdr}; }} "
+                    "QFrame#LeaveCell:hover { background:#FECACA; border:2px solid #DC2626; }"
+                )
+                if has_ann:
+                    cell.setToolTip("再點一次取消特休")
+                elif has_off:
+                    cell.setToolTip("點擊設為特休（特休優先，將取消該日排休）")
+                else:
+                    cell.setToolTip("點擊設為特休（紅色，每日折抵 2 診）")
+            else:
+                cell.setStyleSheet(
+                    f"QFrame#LeaveCell {{ background:{bg}; border:{bdr}; }} "
+                    "QFrame#LeaveCell:hover { background:#EDE9FE; border:2px solid #7C3AED; }"
+                )
+                if has_off:
+                    cell.setToolTip("再點一次取消排休")
+                elif has_ann:
+                    cell.setToolTip("此日已為特休（特休優先）；若要取消特休請先點上方「特休日」")
+                else:
+                    cell.setToolTip("點擊自動填入排休（紫色，每週 1 天）")
+            d_lbl.setStyleSheet(f"font-size:8.5pt; font-weight:700; color:{d_fg}; border:none; background:transparent;")
+
+    def _render_weekly_summary_panel(self) -> None:
         state = self.get_state()
-        if state.finalized:
-            show_finalized_locked_info(self, "已定案鎖死", "本月班表已定案鎖死，無法清除請假。")
+        date_str = self._selected_date or f"{state.year:04d}-{state.month:02d}-01"
+        wk = week_key_for_date(date_str)
+        asst = state.assistants.get(self._selected_assistant_name)
+
+        ws = dt.date.fromisoformat(wk)
+        we = week_end_saturday(ws)
+        c_idx = cycle_index_for_date(ws)
+        c_start, c_end = cycle_date_range(c_idx)
+
+        self.ws_title_lbl.setText(
+            f"📊 週次摘要 — {asst.name if asst else '（未選助理）'}"
+            + ("  [試排資料]" if state.is_trial_demo_data else "")
+        )
+        self.ws_cycle_lbl.setText(
+            f"<b>第 {c_idx} 週期</b> ({c_start.month}/{c_start.day}–{c_end.month}/{c_end.day})<br>"
+            f"本週（日～六）：<b>{ws.year}/{ws.month:02d}/{ws.day:02d}（日）～ {we.year}/{we.month:02d}/{we.day:02d}（六）</b>"
+        )
+
+        if asst is not None:
+            q = compute_assistant_week_quota(state, asst, wk)
+            cyc_locked = is_assistant_cycle_locked(state, asst.name, c_idx)
+            done_wks, total_wks, _miss_wks = assistant_cycle_off_progress(state, asst, c_idx)
+            if cyc_locked:
+                lock_txt = f"🔒 {asst.name} 第 {c_idx} 週期（四週）排休已鎖定"
+                lock_col = "#C2410C"
+            elif done_wks >= total_wks:
+                lock_txt = f"✔ 本週期已選滿 {done_wks}/{total_wks} 排休（尚未鎖定）"
+                lock_col = "#047857"
+            elif q.is_full_week_annual_leave:
+                lock_txt = f"✔ 整週特休（本週期進度 {done_wks}/{total_wks}）"
+                lock_col = "#065F46"
+            elif q.no_off_override:
+                lock_txt = f"⚡ 特例不排休（可上 6 天／三診×2，本週期 {done_wks}/{total_wks}）"
+                lock_col = "#B45309"
+            elif q.scheduled_off_dates:
+                offs = "、".join(format_short_date(d) for d in q.scheduled_off_dates)
+                lock_txt = f"🟣 排休已選：{offs}（本週期 {done_wks}/{total_wks}，未鎖定）"
+                lock_col = "#5B21B6"
+            else:
+                lock_txt = f"⚠ 排休未選（本週期 {done_wks}/{total_wks}）"
+                lock_col = COLORS["danger"]
+
+            self.ws_status_lbl.setText(f"<span style='color:{lock_col}; font-weight:700;'>{lock_txt}</span>")
+
+            if hasattr(self, "btn_week_no_off"):
+                self.btn_week_no_off.blockSignals(True)
+                self.btn_week_no_off.setChecked(bool(q.no_off_override))
+                self.btn_week_no_off.setEnabled(
+                    (not state.finalized) and (not cyc_locked) and (not getattr(asst, "is_trainee", False))
+                )
+                if q.no_off_override:
+                    self.btn_week_no_off.setText("✓ 特例：本週不排休中（可上 6 天／三診×2）")
+                    self.btn_week_no_off.setStyleSheet(
+                        "QPushButton { background:#FEF3C7; color:#92400E; border:1.5px solid #F59E0B; "
+                        "font-weight:700; padding:4px 8px; border-radius:4px; }"
+                    )
+                else:
+                    self.btn_week_no_off.setText("⚡ 特例：本週不排休（可上 6 天）")
+                    self.btn_week_no_off.setStyleSheet("")
+                self.btn_week_no_off.blockSignals(False)
+
+            hol_desc = (
+                f"{q.holiday_credit} 診（{', '.join(d[5:] for d in q.national_holiday_dates)}）"
+                if q.has_national_holiday
+                else "0 診（無）"
+            )
+            self.ws_metrics_lbl.setText(
+                f"• 特休天數：<b>{q.annual_leave_days} 天</b>（特休折抵 <b>{q.annual_credit} 診</b>）<br>"
+                f"• 國定假日折抵：<b>{hol_desc}</b><br>"
+                f"• 應排診次：<b>{q.required_clinics} 診</b>"
+                + ("（<b>整週特休 0 診</b>）" if q.is_full_week_annual_leave and not q.negative_target else "")
+            )
+            self.ws_formula_lbl.setText(q.formula_text)
+            if q.negative_target:
+                self.ws_formula_lbl.setStyleSheet(
+                    f"background:{COLORS['danger_soft']}; color:#991B1B; font-weight:700; padding:5px 7px; border-radius:4px;"
+                )
+            else:
+                self.ws_formula_lbl.setStyleSheet(
+                    f"background:{COLORS['primary_soft']}; color:#1E3A8A; font-weight:700; padding:5px 7px; border-radius:4px;"
+                )
+
+            if not q.data_complete:
+                miss_txt = "、".join(d[5:] for d in q.missing_dates)
+                self.ws_incomplete_lbl.setText(f"⚠ 本週資料未齊（待確認日期：{miss_txt}）")
+                self.ws_incomplete_lbl.setVisible(True)
+            else:
+                self.ws_incomplete_lbl.setVisible(False)
+        else:
+            self.ws_status_lbl.setText("")
+            self.ws_metrics_lbl.setText("")
+            self.ws_formula_lbl.setText("")
+            self.ws_incomplete_lbl.setVisible(False)
+            if hasattr(self, "btn_week_no_off"):
+                self.btn_week_no_off.blockSignals(True)
+                self.btn_week_no_off.setChecked(False)
+                self.btn_week_no_off.setEnabled(False)
+                self.btn_week_no_off.setText("⚡ 特例：本週不排休（可上 6 天）")
+                self.btn_week_no_off.setStyleSheet("")
+                self.btn_week_no_off.blockSignals(False)
+
+        self._update_leave_reminder_banner()
+
+        # Validation warnings (資料待確認) & missing weekly offs scoped to active 4-week cycle
+        cyc_week_keys = weeks_in_cycle(max(1, int(self._active_cycle or 1)))
+        val = validate_schedule_inputs(state, week_keys=cyc_week_keys)
+        if val.pending_confirmation_issues:
+            lines = [f"• {iss.message}" for iss in val.pending_confirmation_issues[:8]]
+            if len(val.pending_confirmation_issues) > 8:
+                lines.append(f"…另計 {len(val.pending_confirmation_issues) - 8} 筆待確認")
+            self.val_body_lbl.setText("\n".join(lines))
+            self.validation_card.setVisible(True)
+        else:
+            self.validation_card.setVisible(False)
+
+        # Missing weekly offs list (未選排休人員與週次 — active 4 weeks only)
+        missing_offs = find_missing_weekly_offs(state, week_keys=cyc_week_keys)
+        self.missing_off_list.clear()
+        self.missing_off_title.setText(f"未選排休人員與週次（{len(missing_offs)} 筆）")
+        if not missing_offs:
+            ok_item = QtWidgets.QListWidgetItem("✔ 本範圍所有助理皆已完成每週排休")
+            ok_item.setFlags(QtCore.Qt.ItemFlag.NoItemFlags)
+            self.missing_off_list.addItem(ok_item)
+        else:
+            for item in missing_offs:
+                txt = f"{item['assistant_name']} — {item['week_label']}"
+                lw_item = QtWidgets.QListWidgetItem(txt)
+                lw_item.setData(QtCore.Qt.ItemDataRole.UserRole, (item["assistant_name"], item["week_key"]))
+                self.missing_off_list.addItem(lw_item)
+
+    def _on_missing_off_clicked(self, item: QtWidgets.QListWidgetItem) -> None:
+        data = item.data(QtCore.Qt.ItemDataRole.UserRole)
+        if not data:
             return
-        name = self._selected_assistant_name
-        asst = state.assistants.get(name)
-        if asst and asst.leave_locked:
-            QtWidgets.QMessageBox.information(self, "已鎖定", f"{name} 的休假已鎖定，請先解鎖。")
-            return
-        state.unavailabilities = [u for u in state.unavailabilities if u.assistant_name != name]
-        self._refresh_assistant_controls()
-        self._render_leave_calendar()
-        self._refresh_leave_table()
-        self._notify_leave_changed()
-
-    def _delete_selected_leave(self) -> None:
-        state = self.get_state()
-        if state.finalized:
-            show_finalized_locked_info(self, "已定案鎖死", "本月班表已定案鎖死，無法刪除請假。")
-            return
-        name = self._selected_assistant_name
-        asst = state.assistants.get(name)
-        if asst and asst.leave_locked:
-            QtWidgets.QMessageBox.information(self, "已鎖定", f"{name} 的休假已鎖定，請先解鎖。")
-            return
-        lid = self._selected_leave_id()
-        if not lid:
-            return
-        state.unavailabilities = [u for u in state.unavailabilities if u.id != lid]
-        self._refresh_assistant_controls()
-        self._render_leave_calendar()
-        self._refresh_leave_table()
-        self._notify_leave_changed()
-
-    def _edit_selected_leave(self) -> None:
-        state = self.get_state()
-        if state.finalized:
-            show_finalized_locked_info(self, "已定案鎖死", "本月班表已定案鎖死，無法修改請假。")
-            return
-        name = self._selected_assistant_name
-        asst = state.assistants.get(name)
-        if asst and asst.leave_locked:
-            QtWidgets.QMessageBox.information(self, "已鎖定", f"{name} 的休假已鎖定，請先解鎖。")
-            return
-        lid = self._selected_leave_id()
-        target = next((u for u in state.unavailabilities if u.id == lid), None) if lid else None
-        if target is None:
-            return
-
-        dlg = QtWidgets.QDialog(self)
-        dlg.setWindowTitle(f"編輯休假 — {name} {format_short_date(target.date)}")
-        dlg.resize(340, 170)
-        lay = QtWidgets.QVBoxLayout(dlg)
-        sc_cb = QtWidgets.QComboBox()
-        sc_cb.addItems(["ALL_DAY", "AM", "PM", "EVE", "CUSTOM"])
-        sc_cb.setCurrentText(target.scope)
-        s_ed = QtWidgets.QLineEdit(target.start_time)
-        e_ed = QtWidgets.QLineEdit(target.end_time)
-
-        def on_sc():
-            sc = sc_cb.currentText()
-            if sc == "ALL_DAY":
-                s_ed.setText("00:00")
-                e_ed.setText("23:59")
-            elif sc in DEFAULT_PERIOD_TIMES:
-                s_ed.setText(DEFAULT_PERIOD_TIMES[sc][0])
-                e_ed.setText(DEFAULT_PERIOD_TIMES[sc][1])
-
-        sc_cb.currentIndexChanged.connect(on_sc)
-        form = QtWidgets.QFormLayout()
-        form.addRow("時段：", sc_cb)
-        t_row = QtWidgets.QHBoxLayout()
-        t_row.addWidget(s_ed)
-        t_row.addWidget(QtWidgets.QLabel("–"))
-        t_row.addWidget(e_ed)
-        form.addRow("時間：", t_row)
-        lay.addLayout(form)
-
-        btns = QtWidgets.QHBoxLayout()
-        btns.addStretch()
-        cancel = QtWidgets.QPushButton("取消")
-        cancel.clicked.connect(dlg.reject)
-        ok = QtWidgets.QPushButton("儲存")
-        ok.setObjectName("PrimaryBtn")
-
-        opened_ym = (state.year, state.month)
-        opened_uid = target.id
-
-        def save():
-            cur_state = self.get_state()
-            if cur_state is not state or (cur_state.year, cur_state.month) != opened_ym:
-                dlg.reject()
-                return
-            if cur_state.finalized:
-                show_finalized_locked_info(dlg, "已定案鎖死", "本月班表已於對話框開啟期間定案鎖死，無法儲存請假修改。")
-                dlg.reject()
-                return
-            cur_asst = cur_state.assistants.get(name)
-            if cur_asst and cur_asst.leave_locked:
-                if popups_enabled(self):
-                    QtWidgets.QMessageBox.information(dlg, "已鎖定", f"{name} 的休假已鎖定，請先解鎖。")
-                dlg.reject()
-                return
-            live_target = next((u for u in cur_state.unavailabilities if u.id == opened_uid), None)
-            if live_target is None:
-                dlg.reject()
-                return
-            try:
-                if hhmm_to_min(e_ed.text().strip()) <= hhmm_to_min(s_ed.text().strip()):
-                    raise ValueError("結束時間需晚於開始時間")
-            except Exception as exc:
-                if popups_enabled(self):
-                    QtWidgets.QMessageBox.critical(dlg, "時間錯誤", str(exc))
-                return
-            live_target.scope = sc_cb.currentText()
-            live_target.start_time = s_ed.text().strip()
-            live_target.end_time = e_ed.text().strip()
-            dlg.accept()
-            self._refresh_assistant_controls()
-            self._render_leave_calendar()
-            self._refresh_leave_table()
-            self._notify_leave_changed()
-
-        ok.clicked.connect(save)
-        btns.addWidget(cancel)
-        btns.addWidget(ok)
-        lay.addLayout(btns)
-        dlg.exec()
+        asst_name, wk = data
+        self.select_assistant(asst_name)
+        # Select Monday of that week so user lands right on an actionable workday
+        mon_iso = (dt.date.fromisoformat(wk) + dt.timedelta(days=1)).isoformat()
+        self.set_selected_date(mon_iso)
 
     # ------------------------------------------------------------------
-    # Clinic Dialog Openers
+    # Jump Signals & Dialog Openers
     # ------------------------------------------------------------------
+    def _emit_jump_schedule(self) -> None:
+        if not self._selected_date:
+            return
+        self.jump_to_week_schedule_requested.emit(week_key_for_date(self._selected_date))
+
+    def _emit_jump_print(self) -> None:
+        if not self._selected_date:
+            return
+        self.jump_to_print_preview_requested.emit(week_key_for_date(self._selected_date))
+
     def _open_day_dialog(self, date_str: str) -> None:
         if not date_str:
             return
-        DayClinicsDialog(self, date_str, self.get_state(), self.get_result(), self.on_state_changed).exec()
+        dlg = DayClinicsDialog(self, date_str, self.get_state(), self.get_result(), self.on_state_changed)
+        dlg.exec()
 
     def _open_single_clinic_editor(self, clinic: ClinicSession) -> None:
         if self.get_state().finalized:
@@ -1134,5 +2540,5 @@ class CalendarTab(QtWidgets.QWidget):
             self.get_result(),
             self.on_state_changed,
             clinic=None,
-            default_date=self._selected_doc_date or None,
+            default_date=self._selected_date or None,
         ).exec()

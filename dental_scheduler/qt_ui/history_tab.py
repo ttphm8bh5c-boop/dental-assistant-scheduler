@@ -1,9 +1,11 @@
-"""Tab 6 (Qt 6): Historical Monthly Rosters, Finalization Lock & Annual Year-End Review."""
+"""Tab 6 (Qt 6): Historical Monthly Rosters, Finalization Lock, Annual Year-End Review & Read-Only Legacy Counter Viewer."""
 
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from PySide6 import QtCore, QtWidgets
 
@@ -14,14 +16,86 @@ from dental_scheduler.history import (
     list_available_history_years,
     load_year_history,
 )
-from dental_scheduler.models import AppState, PERIODS, PERIOD_LABELS
+from dental_scheduler.models import AppState, PERIODS, PERIOD_LABELS, format_doctor_display
 from dental_scheduler.solver import ScheduleResult
 from .print_preview import PrintPreviewDialog
 from .theme import COLORS, app_export_dir
 
+_LEGACY_KIND_LABELS = {
+    "role_assignment": "舊版櫃檯指派",
+    "role_lock": "舊版櫃檯鎖定",
+    "role_override": "舊版櫃檯覆寫",
+    "role_rule": "舊版櫃檯規則",
+    "result_gap": "舊版櫃檯缺口",
+    "result_conflict": "舊版櫃檯衝突",
+    "result_diff": "舊版櫃檯異動",
+}
+
+
+def _parse_slot_date_period(key_str: str) -> tuple[str, str]:
+    s = str(key_str or "").strip()
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})_(AM|PM|EVE)(?:_.*)?$", s)
+    if m:
+        p = m.group(2)
+        return m.group(1), f"{PERIOD_LABELS.get(p, p)} ({p})"
+    m2 = re.match(r"^(AM|PM|EVE)(?:_.*)?$", s)
+    if m2:
+        p = m2.group(1)
+        return "—", f"{PERIOD_LABELS.get(p, p)} ({p})"
+    return "—", "—"
+
+
+def _format_legacy_counter_row(rec: dict[str, Any], default_source: str) -> tuple[str, str, str, str, str]:
+    kind_raw = str(rec.get("kind", "legacy_counter"))
+    kind_lbl = _LEGACY_KIND_LABELS.get(kind_raw, kind_raw)
+
+    src_inner = str(rec.get("source", "")).strip()
+    source_lbl = f"{default_source} ({src_inner})" if (src_inner and src_inner not in default_source) else (src_inner or default_source)
+
+    key_hint = str(rec.get("slot_id") or rec.get("key") or "")
+    data = rec.get("data") if isinstance(rec.get("data"), dict) else {}
+
+    date_str = str(rec.get("date") or data.get("date") or "").strip()
+    period_raw = str(rec.get("period") or data.get("period") or "").strip()
+    if not date_str or not period_raw:
+        p_date, p_period = _parse_slot_date_period(key_hint or str(data.get("task_id", "")))
+        if not date_str:
+            date_str = p_date
+        if not period_raw:
+            period_lbl = p_period
+        else:
+            period_lbl = f"{PERIOD_LABELS.get(period_raw, period_raw)} ({period_raw})" if period_raw in PERIOD_LABELS else period_raw
+    else:
+        period_lbl = f"{PERIOD_LABELS.get(period_raw, period_raw)} ({period_raw})" if period_raw in PERIOD_LABELS else period_raw
+
+    detail_parts: list[str] = []
+    assts = rec.get("assistants") or data.get("locked_assistants") or data.get("assigned")
+    if isinstance(assts, list) and assts:
+        detail_parts.append("助理：" + "、".join(str(x) for x in assts))
+    if isinstance(rec.get("assistant_name"), str) and rec.get("assistant_name"):
+        detail_parts.append(f"助理：{rec['assistant_name']}")
+    if isinstance(data.get("assistant_name"), str) and data.get("assistant_name"):
+        detail_parts.append(f"助理：{data['assistant_name']}")
+    if data:
+        if "status" in data:
+            detail_parts.append(f"狀態:{data['status']}")
+        if "required_count" in data:
+            detail_parts.append(f"人數:{data['required_count']}")
+        if "start_time" in data and "end_time" in data:
+            detail_parts.append(f"{data['start_time']}–{data['end_time']}")
+        if "summary" in data and data["summary"]:
+            detail_parts.append(str(data["summary"]))
+        if "reason" in data and data["reason"]:
+            detail_parts.append(str(data["reason"]))
+    if not detail_parts:
+        compact = {k: v for k, v in rec.items() if k not in ("kind", "source", "slot_id", "key")}
+        detail_parts.append(json.dumps(compact, ensure_ascii=False) if compact else (key_hint or "—"))
+
+    return (source_lbl, kind_lbl, date_str or "—", period_lbl or "—", " ｜ ".join(detail_parts))
+
 
 class HistoryTab(QtWidgets.QWidget):
-    """Tab 6: Locked historical schedules, annual attendance/leave KPIs, and year-end Excel export."""
+    """Tab 6: Locked historical schedules, annual attendance/leave KPIs, year-end Excel export & legacy counter viewer."""
 
     def __init__(
         self,
@@ -30,6 +104,7 @@ class HistoryTab(QtWidgets.QWidget):
         on_finalize_and_next_month: Callable[[], None],
         on_set_month_finalized: Callable[[int, int, bool], None],
         on_switch_month: Callable[[int, int], None],
+        get_state: Optional[Callable[[], AppState]] = None,
     ):
         super().__init__()
         self.get_state_dir = get_state_dir
@@ -37,6 +112,7 @@ class HistoryTab(QtWidgets.QWidget):
         self.on_finalize_and_next_month = on_finalize_and_next_month
         self.on_set_month_finalized = on_set_month_finalized
         self.on_switch_month = on_switch_month
+        self.get_state = get_state
 
         self._months: list[MonthlyHistorySummary] = []
         self._annual_rows: list[AnnualAssistantSummary] = []
@@ -90,6 +166,11 @@ class HistoryTab(QtWidgets.QWidget):
         self._build_months_tab()
         self.sub_tabs.addTab(self.months_tab, "🗂️ 歷史月份班表查閱與定案鎖定")
 
+        # Sub-tab 3: Read-Only Legacy Counter Records Viewer
+        self.legacy_counter_tab = QtWidgets.QWidget()
+        self._build_legacy_counter_tab()
+        self.sub_tabs.addTab(self.legacy_counter_tab, "🗃️ 舊版櫃檯紀錄（唯讀查閱）")
+
     def _build_annual_tab(self) -> None:
         lay = QtWidgets.QVBoxLayout(self.annual_tab)
         lay.setSpacing(6)
@@ -140,7 +221,6 @@ class HistoryTab(QtWidgets.QWidget):
         self.annual_table.itemSelectionChanged.connect(self._on_annual_row_selected)
         split.addWidget(self.annual_table)
 
-        # Bottom detail split: Monthly breakdown + Leave records
         bot_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
 
         m_grp = QtWidgets.QGroupBox("📅 逐月出勤與請假明細（點選上方助理查看）")
@@ -179,9 +259,9 @@ class HistoryTab(QtWidgets.QWidget):
         btn_lock.clicked.connect(lambda: self._toggle_selected_month_finalized(True))
         btn_unlock = QtWidgets.QPushButton("🔓 解鎖修改")
         btn_unlock.clicked.connect(lambda: self._toggle_selected_month_finalized(False))
-        btn_open = QtWidgets.QPushButton("📂 切換檢視此月")
+        btn_open = QtWidgets.QPushButton("📂 切換此月")
         btn_open.clicked.connect(self._switch_to_selected_month)
-        btn_print = QtWidgets.QPushButton("🖨️ 預覽列印此月")
+        btn_print = QtWidgets.QPushButton("🖨️ 預覽列印")
         btn_print.setObjectName("PrimaryBtn")
         btn_print.clicked.connect(self._print_selected_month)
         for b in (btn_lock, btn_unlock, btn_open, btn_print):
@@ -200,6 +280,16 @@ class HistoryTab(QtWidgets.QWidget):
 
         right = QtWidgets.QGroupBox("唯讀班表快照（當月最後定案內容）")
         rl = QtWidgets.QVBoxLayout(right)
+        self.roster_doc_legend_lbl = QtWidgets.QLabel("")
+        self.roster_doc_legend_lbl.setWordWrap(True)
+        self.roster_doc_legend_lbl.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Minimum
+        )
+        self.roster_doc_legend_lbl.setStyleSheet(
+            f"background:{COLORS['surface_alt']}; color:{COLORS['text_muted']}; padding:3px 6px; "
+            f"border:1px solid {COLORS['border']}; border-radius:3px; font-size:8.3pt;"
+        )
+        rl.addWidget(self.roster_doc_legend_lbl)
         self.month_roster_table = QtWidgets.QTableWidget(0, 4)
         self.month_roster_table.setHorizontalHeaderLabels(["日期", "早診", "午診", "晚診"])
         self.month_roster_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
@@ -209,6 +299,38 @@ class HistoryTab(QtWidgets.QWidget):
         split.addWidget(right)
         split.setSizes([520, 620])
         lay.addWidget(split)
+
+    def _build_legacy_counter_tab(self) -> None:
+        lay = QtWidgets.QVBoxLayout(self.legacy_counter_tab)
+        lay.setSpacing(6)
+
+        self.legacy_counter_banner = QtWidgets.QLabel(
+            "🗃️ 舊版櫃檯紀錄（唯讀查閱）：櫃檯角色已退役，不再參與現行自動排班、每週計診、工時統計與新版 Excel／PDF 匯出；"
+            "此處僅唯讀保存從舊版班表升級或匯入之原始櫃檯紀錄供歷史查閱。"
+        )
+        self.legacy_counter_banner.setWordWrap(True)
+        self.legacy_counter_banner.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Minimum
+        )
+        self.legacy_counter_banner.setStyleSheet(
+            f"background:{COLORS['surface_alt']}; color:{COLORS['text_muted']}; padding:8px 10px; "
+            f"border:1px solid {COLORS['border']}; border-radius:4px; font-weight:600;"
+        )
+        lay.addWidget(self.legacy_counter_banner)
+
+        self.legacy_counter_count_lbl = QtWidgets.QLabel("共 0 筆舊版櫃檯紀錄")
+        self.legacy_counter_count_lbl.setObjectName("SectionTitle")
+        lay.addWidget(self.legacy_counter_count_lbl)
+
+        self.legacy_counter_table = QtWidgets.QTableWidget(0, 5)
+        self.legacy_counter_table.setHorizontalHeaderLabels(["來源", "紀錄類型", "日期", "時段", "助理／詳細內容"])
+        hdr = self.legacy_counter_table.horizontalHeader()
+        hdr.setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(4, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.legacy_counter_table.verticalHeader().setVisible(False)
+        self.legacy_counter_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.legacy_counter_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        lay.addWidget(self.legacy_counter_table, 1)
 
     def refresh(self) -> None:
         state_dir = self.get_state_dir()
@@ -322,6 +444,46 @@ class HistoryTab(QtWidgets.QWidget):
         else:
             self.month_roster_table.setRowCount(0)
 
+        self._render_legacy_counter_records()
+
+    def _render_legacy_counter_records(self) -> None:
+        rows: list[tuple[str, str, str, str, str]] = []
+        seen_sigs: set[str] = set()
+
+        def _collect(records: list[dict[str, Any]], source_label: str) -> None:
+            for rec in (records or []):
+                if not isinstance(rec, dict):
+                    continue
+                sig = source_label + "::" + json.dumps(rec, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                if sig in seen_sigs:
+                    continue
+                seen_sigs.add(sig)
+                rows.append(_format_legacy_counter_row(rec, source_label))
+
+        if self.get_state is not None:
+            cur_st = self.get_state()
+            if cur_st is not None and getattr(cur_st, "legacy_counter_records", None):
+                _collect(cur_st.legacy_counter_records, f"{cur_st.year}年{cur_st.month}月（目前工作月）")
+
+        for ms in self._months:
+            st = ms.state
+            if st is not None and getattr(st, "legacy_counter_records", None):
+                _collect(st.legacy_counter_records, f"{ms.year}年{ms.month}月")
+
+        self.legacy_counter_count_lbl.setText(
+            f"舊版櫃檯紀錄（唯讀查閱）：共 {len(rows)} 筆"
+            if rows
+            else "舊版櫃檯紀錄（唯讀查閱）：目前無舊版櫃檯紀錄"
+        )
+        self.legacy_counter_table.setRowCount(len(rows))
+        for r_i, row_vals in enumerate(rows):
+            for c_i, val in enumerate(row_vals):
+                it = QtWidgets.QTableWidgetItem(val)
+                if c_i in (0, 1, 2, 3):
+                    it.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                self.legacy_counter_table.setItem(r_i, c_i, it)
+        self.legacy_counter_table.resizeColumnsToContents()
+
     def _on_annual_row_selected(self) -> None:
         row = self.annual_table.currentRow()
         if 0 <= row < len(self._annual_rows):
@@ -358,23 +520,80 @@ class HistoryTab(QtWidgets.QWidget):
 
     def _render_month_roster(self, ms: MonthlyHistorySummary) -> None:
         st = ms.state
-        res = st.last_result or {}
-        clinic_assign = res.get("clinic_assignments", {})
-        role_assign = res.get("role_assignments", {})
+        # Include every saved cycle in this historical file, with the latest solve
+        # taking precedence for any week it covers.
+        clinic_assign = {}
+        role_assign = {}
+        for res in [*st.cycle_results.values(), st.last_result or {}]:
+            clinic_assign.update(res.get("clinic_assignments") or {})
+            role_assign.update(res.get("role_assignments") or {})
+
+        def _fmt_asst(name: str) -> str:
+            a = st.assistants.get(name)
+            if a is not None and getattr(a, "is_trainee", False):
+                return f"{name}(見習)"
+            return name
+
+        # Visible full-name doctor legend (ensures Dr.I 林依靜 is always visible)
+        doc_legend_parts = [
+            format_doctor_display(code, rule.name)
+            for code, rule in st.doctor_rules.items()
+            if not rule.archived
+        ]
+        if hasattr(self, "roster_doc_legend_lbl"):
+            self.roster_doc_legend_lbl.setText(
+                "醫師對照：" + " ｜ ".join(doc_legend_parts) if doc_legend_parts else ""
+            )
 
         by_dp: dict[tuple[str, str], list[str]] = {}
         dates_set: set[str] = set()
         for c in st.active_clinics():
             dates_set.add(c.date)
             assigned = clinic_assign.get(c.id, c.locked_assistants)
-            asst_txt = "、".join(assigned) if assigned else "（未排）"
-            by_dp.setdefault((c.date, c.period), []).append(f"{c.doctor_code}: {asst_txt}")
+            asst_txt = "、".join(_fmt_asst(n) for n in assigned) if assigned else "（未排）"
+            doc_rule = st.doctor_rules.get(c.doctor_code)
+            doc_disp = format_doctor_display(c.doctor_code, doc_rule.name if doc_rule else "")
+            by_dp.setdefault((c.date, c.period), []).append(f"{doc_disp}: {asst_txt}")
+
+        duty_by_dp: dict[tuple[str, str], list[str]] = {}
+
+        def _add_duty_names(d_iso: str, period: str, names: list[str]) -> None:
+            if not d_iso or period not in PERIODS or not names:
+                return
+            dates_set.add(d_iso)
+            bucket = duty_by_dp.setdefault((d_iso, period), [])
+            for nm in names:
+                ns = str(nm).strip()
+                if ns and ns not in bucket:
+                    bucket.append(ns)
 
         for sid, names in role_assign.items():
-            if sid.endswith("_duty") and names:
-                parts = sid.split("_")
+            if str(sid).endswith("_duty") and names:
+                parts = str(sid).split("_")
                 if len(parts) >= 2:
-                    by_dp.setdefault((parts[0], parts[1]), []).append(f"值日: {'、'.join(names)}")
+                    _add_duty_names(parts[0], parts[1], list(names))
+
+        for sid, names in (getattr(st, "role_locks", {}) or {}).items():
+            if str(sid).endswith("_duty") and names:
+                parts = str(sid).split("_")
+                if len(parts) >= 2:
+                    _add_duty_names(parts[0], parts[1], list(names))
+
+        for sid, slot in (getattr(st, "imported_duty_slots", {}) or {}).items():
+            if not isinstance(slot, dict):
+                continue
+            d_iso = str(slot.get("date") or "").strip()
+            period = str(slot.get("period") or "").strip()
+            if (not d_iso or not period) and str(sid).endswith("_duty"):
+                parts = str(sid).split("_")
+                if len(parts) >= 2:
+                    d_iso = d_iso or parts[0]
+                    period = period or parts[1]
+            _add_duty_names(d_iso, period, list(slot.get("assistants") or []))
+
+        for (d_iso, period), names in duty_by_dp.items():
+            duty_fmt = "、".join(_fmt_asst(n) for n in names)
+            by_dp.setdefault((d_iso, period), []).append(f"值日: {duty_fmt}")
 
         dates = sorted(dates_set)
         self.month_roster_table.setRowCount(len(dates))
@@ -413,10 +632,10 @@ class HistoryTab(QtWidgets.QWidget):
             QtWidgets.QMessageBox.warning(
                 self,
                 "無法直接列印",
-                f"{ms.year} 年 {ms.month} 月 班表{ms.freshness_reason or '尚未排班完成'}，無法直接列印。\n請先「切換檢視此月」並重新執行自動排班。",
+                f"{ms.year} 年 {ms.month} 月 班表{ms.freshness_reason or '尚未排班完成'}，無法直接列印。\n請先「切換此月」並重新執行自動排班。",
             )
             return
-        res = ScheduleResult.from_dict(ms.state.last_result) if ms.state.last_result else None
+        res = ScheduleResult.from_dict(ms.display_result) if ms.display_result else None
         win = self.window()
         adj = (
             win._adjacent_month_states(ms.year, ms.month)

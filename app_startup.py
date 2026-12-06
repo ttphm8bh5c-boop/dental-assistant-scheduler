@@ -1,0 +1,379 @@
+"""Lightweight single-instance guard and instant startup splash screen.
+
+This module intentionally imports ONLY Python standard library modules and
+PySide6 QtWidgets/QtGui/QtCore (never dental_scheduler, ortools, or openpyxl)
+so the splash screen renders immediately on launch before heavy imports load.
+"""
+
+from __future__ import annotations
+
+import ctypes
+from pathlib import Path
+import re
+import sys
+import time
+from typing import Optional
+
+from PySide6 import QtCore, QtGui, QtWidgets
+
+ERROR_ALREADY_EXISTS = 183
+DEFAULT_MUTEX_NAME = "Local\\DentalAssistantScheduler_SingleInstance_v1"
+
+CHANGELOG_BULLETS: tuple[str, ...] = (
+    "• v1.1 排班演算法升級：強制每週必留至少 1 天排休（週一～六最多 5 個上班日）、Ruby／Lily 預設不上晚診週目標 10 診（0 天三班）",
+    "• v1.1 人性化班型與體力保護：全面優先相連兩診（0 早＋晚拆班）、三診（早中晚）成對落在週一～五、禁止連續六診，三診隔天優先排休／次選午晚班",
+    "• v1.1 特休固定 2 診與可排日過剩提醒：預設關閉 11 診但書，過剩 ≥ 2 診逐日點名可排日並建議協調特休人天（自動去重）",
+    "• v1.1 排除活躍值日生排班與介面選項，保留螢幕週班表、A4 直式 PDF 與 Excel 最底列之空白「值日生：」手寫格",
+    "• 週日～週六四週期（28 天）雙月曆排假、跨月匯入、醫師紙本配色（K/C/N/I/P）與 A4 直式每週一頁 PDF／Excel 列印",
+)
+
+
+class SingleInstanceGuard:
+    """Prevent launching a second instance of the application."""
+
+    def __init__(self, mutex_name: str = DEFAULT_MUTEX_NAME) -> None:
+        self.mutex_name = mutex_name
+        self.acquired = False
+        self._handle: Optional[int] = None
+        self._kernel32 = None
+        self._lock_file: Optional[QtCore.QLockFile] = None
+
+    def acquire(self) -> bool:
+        if self.acquired:
+            return True
+        if sys.platform.startswith("win"):
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+            kernel32.CreateMutexW.restype = ctypes.c_void_p
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+
+            handle = kernel32.CreateMutexW(None, False, self.mutex_name)
+            last_err = ctypes.get_last_error()
+            if not handle:
+                self.acquired = False
+                return False
+            if last_err == ERROR_ALREADY_EXISTS:
+                kernel32.CloseHandle(handle)
+                self._handle = None
+                self.acquired = False
+                return False
+            self._kernel32 = kernel32
+            self._handle = int(handle)
+            self.acquired = True
+            return True
+
+        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.mutex_name)
+        lock_path = Path(QtCore.QDir.tempPath()) / f"{safe_name}.lock"
+        lock = QtCore.QLockFile(str(lock_path))
+        lock.setStaleLockTime(0)
+        if not lock.tryLock(0):
+            self.acquired = False
+            return False
+        self._lock_file = lock
+        self.acquired = True
+        return True
+
+    def release(self) -> None:
+        if sys.platform.startswith("win"):
+            if self._handle is not None and self._kernel32 is not None:
+                try:
+                    self._kernel32.CloseHandle(ctypes.c_void_p(self._handle))
+                finally:
+                    self._handle = None
+                    self._kernel32 = None
+            self.acquired = False
+            return
+
+        if self._lock_file is not None:
+            try:
+                self._lock_file.unlock()
+            finally:
+                self._lock_file = None
+        self.acquired = False
+
+
+def show_already_running_warning(parent: Optional[QtWidgets.QWidget] = None) -> None:
+    """Display a clear Traditional Chinese warning when a second instance is launched."""
+    QtWidgets.QMessageBox.warning(
+        parent,
+        "程式已在執行中",
+        "「智慧牙科助理排班系統」已經開啟，請勿重複啟動。\n\n請切回已開啟的視窗使用。",
+    )
+
+
+def _find_splash_icon() -> Optional[Path]:
+    meipass = getattr(sys, "_MEIPASS", None)
+    if getattr(sys, "frozen", False) and meipass:
+        root = Path(meipass)
+    else:
+        root = Path(__file__).resolve().parent
+    assets_dir = root / "assets"
+    for candidate in ("AppIcon_1024.png", "app_icon.ico"):
+        p = assets_dir / candidate
+        if p.exists():
+            return p
+    return None
+
+
+def _splash_font_family() -> str:
+    if sys.platform == "darwin":
+        return "PingFang TC"
+    if sys.platform.startswith("win"):
+        return "Microsoft JhengHei UI"
+    return "Noto Sans CJK TC"
+
+
+class StartupSplashScreen(QtWidgets.QWidget):
+    """Frameless centered startup splash screen with version changelog and '開始排班' button."""
+
+    start_requested = QtCore.Signal()
+
+    def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
+        flags = (
+            QtCore.Qt.WindowType.Dialog
+            | QtCore.Qt.WindowType.FramelessWindowHint
+            | QtCore.Qt.WindowType.WindowStaysOnTopHint
+        )
+        super().__init__(parent, flags)
+        self.setFixedSize(560, 485)
+        self.setWindowTitle("智慧牙科助理排班系統")
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground, True)
+
+        self._is_ready: bool = False
+        self._start_clicked: bool = False
+        self._closed_without_start: bool = False
+        self._wait_loop: Optional[QtCore.QEventLoop] = None
+
+        font_family = _splash_font_family()
+        self.setStyleSheet(
+            f"""
+            StartupSplashScreen {{
+                background-color: #FFFFFF;
+                border: 1.5px solid #CBD5E1;
+                font-family: "{font_family}", "Segoe UI", sans-serif;
+            }}
+            """
+        )
+
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        accent_bar = QtWidgets.QFrame()
+        accent_bar.setFixedHeight(8)
+        accent_bar.setStyleSheet("background-color: #1D4ED8; border: none;")
+        outer.addWidget(accent_bar)
+
+        body = QtWidgets.QWidget()
+        body_lay = QtWidgets.QVBoxLayout(body)
+        body_lay.setContentsMargins(24, 16, 24, 16)
+        body_lay.setSpacing(8)
+
+        # ---- Header block (Icon + Title + Edition + Subtitle + Meta) ----
+        icon_path = _find_splash_icon()
+        if icon_path is not None:
+            pix = QtGui.QPixmap(str(icon_path))
+            if not pix.isNull():
+                icon_lbl = QtWidgets.QLabel()
+                icon_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                icon_lbl.setPixmap(
+                    pix.scaled(
+                        58,
+                        58,
+                        QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                        QtCore.Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
+                body_lay.addWidget(icon_lbl)
+
+        self.title_label = QtWidgets.QLabel("智慧牙科助理排班系統")
+        self.title_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.title_label.setStyleSheet(
+            f'font-family: "{font_family}"; font-size: 16.5pt; font-weight: 700; color: #0F172A;'
+        )
+        body_lay.addWidget(self.title_label)
+
+        self.edition_label = QtWidgets.QLabel("佳禾牙醫體系特供版")
+        self.edition_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.edition_label.setStyleSheet(
+            f'font-family: "{font_family}"; font-size: 10.5pt; font-weight: 700; color: #047857;'
+        )
+        body_lay.addWidget(self.edition_label)
+
+        self.subtitle_label = QtWidgets.QLabel("Windows 專用・不需聯網・不會外泄隱私")
+        self.subtitle_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.subtitle_label.setStyleSheet(
+            f'font-family: "{font_family}"; font-size: 9.5pt; font-weight: 700; '
+            "color: #1D4ED8; background-color: #EFF6FF; border: 1px solid #BFDBFE; "
+            "border-radius: 6px; padding: 4px 12px;"
+        )
+        body_lay.addWidget(self.subtitle_label, 0, QtCore.Qt.AlignmentFlag.AlignCenter)
+
+        self.meta_label = QtWidgets.QLabel("版本 1.1  ｜  作者：羅崇晉")
+        self.meta_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.meta_label.setStyleSheet(
+            f'font-family: "{font_family}"; font-size: 9pt; color: #475569;'
+        )
+        body_lay.addWidget(self.meta_label)
+
+        # ---- Changelog Panel (版本修改內容) ----
+        changelog_card = QtWidgets.QFrame()
+        changelog_card.setStyleSheet(
+            "QFrame { background-color: #F8FAFC; border: 1px solid #CBD5E1; border-radius: 8px; }"
+        )
+        cl_lay = QtWidgets.QVBoxLayout(changelog_card)
+        cl_lay.setContentsMargins(12, 8, 12, 8)
+        cl_lay.setSpacing(4)
+
+        self.changelog_title_label = QtWidgets.QLabel("版本修改內容")
+        self.changelog_title_label.setStyleSheet(
+            f'font-family: "{font_family}"; font-size: 9.5pt; font-weight: 700; color: #0F172A; '
+            "border: none; background: transparent;"
+        )
+        cl_lay.addWidget(self.changelog_title_label)
+
+        self.changelog_box = QtWidgets.QPlainTextEdit()
+        self.changelog_box.setReadOnly(True)
+        self.changelog_box.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self.changelog_box.setPlainText("\n".join(CHANGELOG_BULLETS))
+        self.changelog_box.setStyleSheet(
+            f'QPlainTextEdit {{ font-family: "{font_family}"; font-size: 8.8pt; color: #334155; '
+            "background-color: transparent; border: none; }"
+        )
+        cl_lay.addWidget(self.changelog_box, 1)
+        body_lay.addWidget(changelog_card, 1)
+
+        # ---- Footer Row: Status (Left) + Start Button (Bottom-Right) ----
+        footer = QtWidgets.QHBoxLayout()
+        footer.setContentsMargins(0, 4, 0, 0)
+        footer.setSpacing(10)
+
+        self.status_label = QtWidgets.QLabel("正在載入系統，請稍候...")
+        self.status_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft)
+        self.status_label.setStyleSheet(
+            f'font-family: "{font_family}"; font-size: 9pt; color: #64748B;'
+        )
+        footer.addWidget(self.status_label, 1)
+
+        self.btn_start = QtWidgets.QPushButton("開始排班")
+        self.btn_start.setEnabled(False)
+        self.btn_start.setDefault(True)
+        self.btn_start.setAutoDefault(True)
+        self.btn_start.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_start.setFixedHeight(32)
+        self.btn_start.setMinimumWidth(96)
+        self.btn_start.setStyleSheet(
+            f"""
+            QPushButton {{
+                font-family: "{font_family}";
+                font-size: 9.5pt;
+                font-weight: 700;
+                color: #FFFFFF;
+                background-color: #1D4ED8;
+                border: 1px solid #1D4ED8;
+                border-radius: 6px;
+                padding: 4px 16px;
+            }}
+            QPushButton:hover:enabled {{
+                background-color: #1E40AF;
+                border-color: #1E40AF;
+            }}
+            QPushButton:pressed:enabled {{
+                background-color: #1E3A8A;
+            }}
+            QPushButton:disabled {{
+                background-color: #CBD5E1;
+                border-color: #CBD5E1;
+                color: #64748B;
+            }}
+            """
+        )
+        self.btn_start.clicked.connect(self._on_start_clicked)
+        footer.addWidget(self.btn_start, 0, QtCore.Qt.AlignmentFlag.AlignRight)
+        body_lay.addLayout(footer)
+
+        outer.addWidget(body, 1)
+        self._center_on_screen()
+
+    def set_ready(self, ready: bool = True) -> None:
+        """Enable the '開始排班' button and prompt the user when initialization finishes."""
+        self._is_ready = bool(ready)
+        self.btn_start.setEnabled(self._is_ready)
+        if self._is_ready:
+            self.status_label.setText("系統載入完成，請點擊「開始排班」進入")
+            self.status_label.setStyleSheet(
+                f'font-family: "{_splash_font_family()}"; font-size: 9pt; font-weight: 600; color: #047857;'
+            )
+            self.btn_start.setFocus(QtCore.Qt.FocusReason.OtherFocusReason)
+        else:
+            self.status_label.setText("正在載入系統，請稍候...")
+            self.status_label.setStyleSheet(
+                f'font-family: "{_splash_font_family()}"; font-size: 9pt; color: #64748B;'
+            )
+
+    def _on_start_clicked(self) -> None:
+        if not self._is_ready:
+            return
+        self._start_clicked = True
+        self.start_requested.emit()
+        if self._wait_loop is not None and self._wait_loop.isRunning():
+            self._wait_loop.quit()
+
+    def wait_for_start(self) -> bool:
+        """Block cleanly in a Qt event loop until '開始排班' is clicked (True) or splash closed (False)."""
+        if self._start_clicked:
+            return True
+        if self._closed_without_start or not self.isVisible():
+            if not self.isVisible():
+                self.show()
+                self.raise_()
+                self.activateWindow()
+        if not self._is_ready:
+            self.set_ready(True)
+        loop = QtCore.QEventLoop(self)
+        self._wait_loop = loop
+        try:
+            loop.exec()
+        finally:
+            self._wait_loop = None
+        return bool(self._start_clicked)
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
+        if event.key() in (QtCore.Qt.Key.Key_Return, QtCore.Qt.Key.Key_Enter, QtCore.Qt.Key.Key_Space):
+            if self._is_ready and self.btn_start.isEnabled():
+                self._on_start_clicked()
+                event.accept()
+                return
+        elif event.key() == QtCore.Qt.Key.Key_Escape:
+            self.close()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        if not self._start_clicked:
+            self._closed_without_start = True
+        if self._wait_loop is not None and self._wait_loop.isRunning():
+            self._wait_loop.quit()
+        super().closeEvent(event)
+
+    def _center_on_screen(self) -> None:
+        screen = QtWidgets.QApplication.primaryScreen()
+        if screen is None:
+            return
+        geo = screen.availableGeometry()
+        x = geo.x() + (geo.width() - self.width()) // 2
+        y = geo.y() + (geo.height() - self.height()) // 2
+        self.move(x, y)
+
+
+def wait_remaining_splash(start_ts: float, min_seconds: float = 1.0) -> None:
+    """Keep the splash screen responsive until at least `min_seconds` have elapsed."""
+    elapsed = time.monotonic() - start_ts
+    remaining_ms = int(round((min_seconds - elapsed) * 1000))
+    if remaining_ms <= 0:
+        return
+    loop = QtCore.QEventLoop()
+    QtCore.QTimer.singleShot(remaining_ms, loop.quit)
+    loop.exec()
