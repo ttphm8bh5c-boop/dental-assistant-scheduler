@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import datetime as dt
-from typing import Callable
+from pathlib import Path
+from typing import Callable, Optional
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from dental_scheduler.models import (
     AppState,
     Assistant,
+    DEFAULT_ASSISTANT_PIN,
+    DEFAULT_LEADER_PIN,
     DEFAULT_PERIOD_TIMES,
     DOCTOR_ORDER,
     HARD_DAILY_MAX_HOURS,
@@ -22,8 +25,11 @@ from dental_scheduler.models import (
     format_clinic_staff_requirement,
     format_doctor_display,
     format_week_label,
+    patch_roster_authority,
+    reconcile_team_locks_on_eligibility_expansion,
     set_assistant_archived,
     sync_national_holidays,
+    validate_pin,
     week_key_for_date,
 )
 from .theme import COLORS, clear_layout, get_doctor_style, popups_enabled, show_finalized_locked_info
@@ -48,13 +54,67 @@ class SettingsTab(QtWidgets.QWidget):
         self,
         get_state: Callable[[], AppState],
         on_state_changed: Callable[[bool], None],
+        get_state_dir: Optional[Callable[[], Path]] = None,
     ):
         super().__init__()
         self.get_state = get_state
         self.on_state_changed = on_state_changed
+        self.get_state_dir = get_state_dir
         self._doc_widgets: dict[str, dict] = {}
         self._asst_period_checks: dict[str, tuple[QtWidgets.QCheckBox, QtWidgets.QCheckBox, QtWidgets.QCheckBox]] = {}
         self._build_ui()
+
+    @staticmethod
+    def _scheduling_eligible_names(state: AppState) -> set[str]:
+        return {a.name for a in state.active_assistants() if not getattr(a, "is_trainee", False)}
+
+    def _commit_assistant_mutation(
+        self,
+        state: AppState,
+        prev_eligible: set[str],
+        mutated_names: list[str],
+        *,
+        snapshot: Optional[dict] = None,
+        fields_only: Optional[dict[str, dict]] = None,
+    ) -> bool:
+        reconcile_team_locks_on_eligibility_expansion(state, prev_eligible)
+        sd = self.get_state_dir() if self.get_state_dir is not None else getattr(self.window(), "state_dir", None)
+        if sd is not None:
+            try:
+                if fields_only is not None:
+                    patch_roster_authority(sd, state, updated_assistant_fields=fields_only)
+                else:
+                    updated = {n: state.assistants[n] for n in mutated_names if n in state.assistants}
+                    patch_roster_authority(sd, state, updated_assistants=updated)
+            except Exception as exc:
+                if snapshot is not None:
+                    state.assistants = snapshot["assistants"]
+                    state.assistant_cycle_locks = snapshot["assistant_cycle_locks"]
+                    state.weekly_off_locks = snapshot["weekly_off_locks"]
+                if popups_enabled(self):
+                    QtWidgets.QMessageBox.warning(
+                        self,
+                        "儲存名單失敗",
+                        f"寫入共用名單權威檔失敗，已還原變更：{exc}",
+                    )
+                return False
+        return True
+
+    def _commit_leader_pin_mutation(self, state: AppState, new_pin: str, prev_pin: str) -> bool:
+        sd = self.get_state_dir() if self.get_state_dir is not None else getattr(self.window(), "state_dir", None)
+        if sd is not None:
+            try:
+                patch_roster_authority(sd, state, leader_pin=new_pin)
+            except Exception as exc:
+                state.leader_pin = prev_pin
+                if popups_enabled(self):
+                    QtWidgets.QMessageBox.warning(
+                        self,
+                        "儲存密碼失敗",
+                        f"寫入 Leader 密碼失敗，已還原原密碼：{exc}",
+                    )
+                return False
+        return True
 
     def _build_ui(self) -> None:
         lay = QtWidgets.QVBoxLayout(self)
@@ -269,6 +329,10 @@ class SettingsTab(QtWidgets.QWidget):
         bar.addWidget(add_btn)
         bar.addWidget(edit_btn)
         bar.addWidget(tog_btn)
+        self.btn_leader_pin = QtWidgets.QPushButton("🔑 Leader 密碼")
+        self.btn_leader_pin.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_leader_pin.clicked.connect(self._open_leader_pin_dialog)
+        bar.addWidget(self.btn_leader_pin)
         bar.addStretch()
         self.save_asst_btn = QtWidgets.QPushButton("💾 存檔（儲存跟診早／午／晚設定）")
         self.save_asst_btn.setObjectName("SuccessBtn")
@@ -361,14 +425,45 @@ class SettingsTab(QtWidgets.QWidget):
             if show_popup:
                 show_finalized_locked_info(self, "已定案鎖死", "本月班表已定案鎖死，無法修改。")
             return
+        import copy
+        snap = {
+            "assistants": copy.deepcopy(state.assistants),
+            "assistant_cycle_locks": copy.deepcopy(state.assistant_cycle_locks),
+            "weekly_off_locks": copy.deepcopy(state.weekly_off_locks),
+        }
+        prev_eligible = self._scheduling_eligible_names(state)
+        fields_only: dict[str, dict] = {}
         for name, (cb_am, cb_pm, cb_eve) in self._asst_period_checks.items():
             asst = state.assistants.get(name)
             if asst is None:
                 continue
-            asst.can_morning = cb_am.isChecked()
-            asst.can_afternoon = cb_pm.isChecked()
-            asst.can_evening = cb_eve.isChecked()
-            asst.is_demo_profile = False
+            am_v = cb_am.isChecked()
+            pm_v = cb_pm.isChecked()
+            eve_v = cb_eve.isChecked()
+            if (
+                asst.can_morning != am_v
+                or asst.can_afternoon != pm_v
+                or asst.can_evening != eve_v
+                or asst.is_demo_profile
+            ):
+                asst.can_morning = am_v
+                asst.can_afternoon = pm_v
+                asst.can_evening = eve_v
+                asst.is_demo_profile = False
+                fields_only[name] = {
+                    "can_morning": am_v,
+                    "can_afternoon": pm_v,
+                    "can_evening": eve_v,
+                    "is_demo_profile": False,
+                }
+        if fields_only and not self._commit_assistant_mutation(
+            state,
+            prev_eligible,
+            list(fields_only.keys()),
+            snapshot=snap,
+            fields_only=fields_only,
+        ):
+            return
         self.on_state_changed(False)
         if show_popup and popups_enabled(self):
             QtWidgets.QMessageBox.information(self, "已存檔", "已儲存所有助理的「早／午／晚」跟診時段設定。")
@@ -395,8 +490,24 @@ class SettingsTab(QtWidgets.QWidget):
             return
         a = state.assistants.get(name)
         if a:
+            import copy
+            snap = {
+                "assistants": copy.deepcopy(state.assistants),
+                "assistant_cycle_locks": copy.deepcopy(state.assistant_cycle_locks),
+                "weekly_off_locks": copy.deepcopy(state.weekly_off_locks),
+            }
+            prev_eligible = self._scheduling_eligible_names(state)
             a.active = not a.active
-            self.on_state_changed(False)
+            if self._commit_assistant_mutation(
+                state,
+                prev_eligible,
+                [name],
+                snapshot=snap,
+                fields_only={name: {"active": a.active}},
+            ):
+                self.on_state_changed(False)
+            else:
+                self._refresh_asst_tab()
 
     def _open_asst_dialog(self, asst: Assistant | None) -> None:
         state = self.get_state()
@@ -436,8 +547,29 @@ class SettingsTab(QtWidgets.QWidget):
         wmax_sp.setValue(min(HARD_WEEKLY_MAX_HOURS, asst.weekly_max_hours) if asst else HARD_WEEKLY_MAX_HOURS)
         pending_note_ed = QtWidgets.QLineEdit(str(getattr(asst, "pending_note", "") or "") if asst else "")
         pending_note_ed.setPlaceholderText("例：週六不上班（待確認備註）")
+        pin_ed = QtWidgets.QLineEdit(getattr(asst, "pin", DEFAULT_ASSISTANT_PIN) if asst else DEFAULT_ASSISTANT_PIN)
+        pin_ed.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+        pin_ed.setMaxLength(4)
+        pin_ed.setValidator(QtGui.QRegularExpressionValidator(QtCore.QRegularExpression(r"^\d{0,4}$")))
+        pin_ed.setPlaceholderText("4位數字（預設 0000）")
+
+        pin_row = QtWidgets.QHBoxLayout()
+        pin_row.setContentsMargins(0, 0, 0, 0)
+        pin_row.setSpacing(6)
+        pin_row.addWidget(pin_ed, 1)
+        pin_reveal_cb = QtWidgets.QCheckBox("顯示")
+        pin_reveal_cb.toggled.connect(
+            lambda checked: pin_ed.setEchoMode(
+                QtWidgets.QLineEdit.EchoMode.Normal if checked else QtWidgets.QLineEdit.EchoMode.Password
+            )
+        )
+        pin_reset_btn = QtWidgets.QPushButton(f"重設 {DEFAULT_ASSISTANT_PIN}")
+        pin_reset_btn.clicked.connect(lambda: pin_ed.setText(DEFAULT_ASSISTANT_PIN))
+        pin_row.addWidget(pin_reveal_cb)
+        pin_row.addWidget(pin_reset_btn)
 
         form.addRow("姓名：", name_ed)
+        form.addRow("登入密碼（4位數字）：", pin_row)
         form.addRow("資格（例 K,C,N,I,P）：", quals_ed)
         form.addRow("每週診數上限（至多）：", tgt_sp)
         form.addRow("每日工時上限：", dmax_sp)
@@ -469,10 +601,23 @@ class SettingsTab(QtWidgets.QWidget):
             nm = name_ed.text().strip()
             if not nm:
                 return
+            try:
+                pin_val = validate_pin(pin_ed.text().strip(), 4, "助理登入密碼")
+            except ValueError as exc:
+                if popups_enabled(self):
+                    QtWidgets.QMessageBox.warning(dlg, "密碼格式不符", str(exc))
+                return
             quals = [x.strip() for x in quals_ed.text().split(",") if x.strip()]
             w_clinics = min(HARD_WEEKLY_CLINIC_CAP, tgt_sp.value())
             d_max_h = min(HARD_DAILY_MAX_HOURS, dmax_sp.value())
             w_max_h = min(HARD_WEEKLY_MAX_HOURS, wmax_sp.value())
+            import copy
+            snap = {
+                "assistants": copy.deepcopy(state.assistants),
+                "assistant_cycle_locks": copy.deepcopy(state.assistant_cycle_locks),
+                "weekly_off_locks": copy.deepcopy(state.weekly_off_locks),
+            }
+            prev_eligible = self._scheduling_eligible_names(state)
             if asst is None:
                 state.assistants[nm] = Assistant(
                     name=nm,
@@ -490,26 +635,99 @@ class SettingsTab(QtWidgets.QWidget):
                     is_demo_profile=False,
                     is_trainee=trainee_cb.isChecked(),
                     pending_note=pending_note_ed.text().strip(),
+                    pin=pin_val,
                 )
             else:
-                asst.active = active_cb.isChecked()
-                asst.qualified_doctors = quals or list(DOCTOR_ORDER)
-                asst.is_independent = indep_cb.isChecked()
-                asst.can_counter = False
-                asst.can_duty = False
-                asst.can_morning = am_cb.isChecked()
-                asst.can_afternoon = pm_cb.isChecked()
-                asst.can_evening = eve_cb.isChecked()
-                asst.weekly_target_clinics = w_clinics
-                asst.daily_max_hours = d_max_h
-                asst.weekly_max_hours = w_max_h
-                asst.is_demo_profile = False
-                asst.is_trainee = trainee_cb.isChecked()
-                asst.pending_note = pending_note_ed.text().strip()
+                target_asst = cur_state.assistants.get(nm)
+                if target_asst is None:
+                    return
+                target_asst.active = active_cb.isChecked()
+                target_asst.qualified_doctors = quals or list(DOCTOR_ORDER)
+                target_asst.is_independent = indep_cb.isChecked()
+                target_asst.can_counter = False
+                target_asst.can_duty = False
+                target_asst.can_morning = am_cb.isChecked()
+                target_asst.can_afternoon = pm_cb.isChecked()
+                target_asst.can_evening = eve_cb.isChecked()
+                target_asst.weekly_target_clinics = w_clinics
+                target_asst.daily_max_hours = d_max_h
+                target_asst.weekly_max_hours = w_max_h
+                target_asst.is_demo_profile = False
+                target_asst.is_trainee = trainee_cb.isChecked()
+                target_asst.pending_note = pending_note_ed.text().strip()
+                target_asst.pin = pin_val
+            if not self._commit_assistant_mutation(state, prev_eligible, [nm], snapshot=snap):
+                return
             dlg.accept()
             self.on_state_changed(False)
 
         ok.clicked.connect(save)
+        btns.addWidget(cancel)
+        btns.addWidget(ok)
+        lay.addLayout(btns)
+        dlg.exec()
+
+    def _open_leader_pin_dialog(self) -> None:
+        state = self.get_state()
+        if state.finalized:
+            show_finalized_locked_info(self, "已定案鎖死", "本月班表已定案鎖死，無法修改 Leader 密碼。")
+            return
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("修改排班 Leader 密碼（6 位數字）")
+        dlg.resize(360, 170)
+        lay = QtWidgets.QVBoxLayout(dlg)
+        form = QtWidgets.QFormLayout()
+        pin_ed = QtWidgets.QLineEdit(getattr(state, "leader_pin", DEFAULT_LEADER_PIN))
+        pin_ed.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+        pin_ed.setMaxLength(6)
+        pin_ed.setValidator(QtGui.QRegularExpressionValidator(QtCore.QRegularExpression(r"^\d{0,6}$")))
+        pin_ed.setPlaceholderText("請輸入 6 位數字（預設 000000）")
+        pin_row = QtWidgets.QHBoxLayout()
+        pin_row.setContentsMargins(0, 0, 0, 0)
+        pin_row.setSpacing(6)
+        pin_row.addWidget(pin_ed, 1)
+        pin_reveal_cb = QtWidgets.QCheckBox("顯示")
+        pin_reveal_cb.toggled.connect(
+            lambda checked: pin_ed.setEchoMode(
+                QtWidgets.QLineEdit.EchoMode.Normal if checked else QtWidgets.QLineEdit.EchoMode.Password
+            )
+        )
+        pin_reset_btn = QtWidgets.QPushButton(f"重設 {DEFAULT_LEADER_PIN}")
+        pin_reset_btn.clicked.connect(lambda: pin_ed.setText(DEFAULT_LEADER_PIN))
+        pin_row.addWidget(pin_reveal_cb)
+        pin_row.addWidget(pin_reset_btn)
+        form.addRow("Leader 6 位數密碼：", pin_row)
+        lay.addLayout(form)
+
+        btns = QtWidgets.QHBoxLayout()
+        btns.addStretch()
+        cancel = QtWidgets.QPushButton("取消")
+        cancel.clicked.connect(dlg.reject)
+        ok = QtWidgets.QPushButton("儲存")
+        ok.setObjectName("PrimaryBtn")
+
+        def save_leader_pin() -> None:
+            cur_state = self.get_state()
+            if cur_state is not state or cur_state.finalized:
+                show_finalized_locked_info(self, "已定案鎖死", "本月班表已定案鎖死，無法修改 Leader 密碼。")
+                dlg.reject()
+                return
+            try:
+                new_pin = validate_pin(pin_ed.text().strip(), 6, "Leader 密碼")
+            except ValueError as exc:
+                if popups_enabled(self):
+                    QtWidgets.QMessageBox.warning(dlg, "密碼格式不符", str(exc))
+                return
+            prev_pin = cur_state.leader_pin
+            cur_state.leader_pin = new_pin
+            if not self._commit_leader_pin_mutation(cur_state, new_pin, prev_pin):
+                return
+            dlg.accept()
+            self.on_state_changed(False)
+            if popups_enabled(self):
+                QtWidgets.QMessageBox.information(self, "已儲存", "已更新排班 Leader 6 位數密碼。")
+
+        ok.clicked.connect(save_leader_pin)
         btns.addWidget(cancel)
         btns.addWidget(ok)
         lay.addLayout(btns)
@@ -928,9 +1146,26 @@ class SettingsTab(QtWidgets.QWidget):
             )
             if ans != QtWidgets.QMessageBox.StandardButton.Yes:
                 return False
+        import copy
+        snap = {
+            "assistants": copy.deepcopy(state.assistants),
+            "assistant_cycle_locks": copy.deepcopy(state.assistant_cycle_locks),
+            "weekly_off_locks": copy.deepcopy(state.weekly_off_locks),
+        }
+        prev_eligible = self._scheduling_eligible_names(state)
         set_assistant_archived(state, name, archived)
         if not archived:
             asst.active = True
+        if not self._commit_assistant_mutation(
+            state,
+            prev_eligible,
+            [name],
+            snapshot=snap,
+            fields_only={name: {"archived": asst.archived, "active": asst.active}},
+        ):
+            self._refresh_asst_tab()
+            self._refresh_archive_tab()
+            return False
         self.on_state_changed(False)
         return True
 

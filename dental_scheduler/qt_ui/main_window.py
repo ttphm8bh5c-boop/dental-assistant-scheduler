@@ -24,6 +24,7 @@ from dental_scheduler.models import (
     add_months,
     apply_assistant_leave_template_to_cycle,
     apply_doctor_schedule_template_to_cycle,
+    apply_roster_and_credentials_to_state,
     auto_finalize_past_months,
     check_result_freshness,
     compute_carryover_from_state,
@@ -42,6 +43,7 @@ from dental_scheduler.models import (
     list_saved_months,
     load_default_assistant_leave_template,
     load_default_doctor_schedule_template,
+    load_roster_authority,
     load_state,
     save_default_assistant_leave_template,
     save_default_doctor_schedule_template,
@@ -294,15 +296,18 @@ class MainWindow(QtWidgets.QMainWindow):
         state_dir: Optional[Union[str, Path]] = None,
         auto_solve_on_empty: bool = False,
         show_error_popup: bool = True,
+        on_back_to_portal: Optional[Callable[[], None]] = None,
     ):
         super().__init__()
         self.state_dir = Path(state_dir) if state_dir is not None else app_data_dir()
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.show_error_popup = show_error_popup
+        self._on_back_to_portal = on_back_to_portal
 
         self._corrupt_file_guard: Optional[Path] = None
         self._last_load_error: Optional[tuple[Path, str]] = None
         self._last_save_error: Optional[str] = None
+        self._authority_load_error: Optional[str] = None
         self._is_solving: bool = False
         self._solve_thread: Optional[QtCore.QThread] = None
         self._solve_worker: Optional[_SolveWorker] = None
@@ -352,6 +357,12 @@ class MainWindow(QtWidgets.QMainWindow):
         ):
             self.run_solve(show_popup=False, solve_mode="trial")
 
+    def _handle_back_to_portal(self) -> None:
+        if not self.save_current_state():
+            return
+        if self._on_back_to_portal is not None:
+            self._on_back_to_portal()
+
     def _apply_initial_geometry(self) -> None:
         screen = QtGui.QGuiApplication.primaryScreen()
         if screen is not None:
@@ -381,13 +392,28 @@ class MainWindow(QtWidgets.QMainWindow):
     def _current_state_path(self) -> Path:
         return state_path_for_month(self.state_dir, self.current_year, self.current_month)
 
+    def _sync_state_from_roster_authority(self, st: AppState) -> None:
+        if st.finalized:
+            return
+        try:
+            auth = load_roster_authority(self.state_dir)
+            if auth is not None:
+                apply_roster_and_credentials_to_state(
+                    st,
+                    leader_pin=auth["leader_pin"],
+                    src_assistants=auth["assistants"],
+                )
+            self._authority_load_error = None
+        except Exception as exc:
+            self._authority_load_error = f"共用名單權威檔讀取失敗（已保留本月資料）：{exc}"
+
     def _load_or_init_month(self, year: int, month: int) -> AppState:
         p = state_path_for_month(self.state_dir, year, month)
         self._corrupt_file_guard = None
         self._last_load_error = None
         if p.exists():
             try:
-                return load_state(str(p))
+                st = load_state(str(p))
             except Exception as exc:
                 self._corrupt_file_guard = p
                 self._last_load_error = (p, str(exc))
@@ -404,6 +430,8 @@ class MainWindow(QtWidgets.QMainWindow):
                     default_template=tpl,
                     default_leave_template=leave_tpl,
                 )
+            self._sync_state_from_roster_authority(st)
+            return st
         if year == YEAR and month == MONTH:
             st = create_demo_state()
         else:
@@ -417,6 +445,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 default_template=tpl,
                 default_leave_template=leave_tpl,
             )
+        self._sync_state_from_roster_authority(st)
         save_state(st, str(p))
         return st
 
@@ -454,6 +483,18 @@ class MainWindow(QtWidgets.QMainWindow):
         h_lay = QtWidgets.QHBoxLayout(hdr)
         h_lay.setContentsMargins(12, 7, 12, 7)
         h_lay.setSpacing(6)
+
+        if self._on_back_to_portal is not None:
+            self.btn_back_portal = QtWidgets.QPushButton("🏠 返回角色入口")
+            self.btn_back_portal.setMinimumWidth(0)
+            self.btn_back_portal.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+            self.btn_back_portal.setStyleSheet(
+                "QPushButton { background:#334155; color:#FFFFFF; border:1px solid #475569; "
+                "font-weight:700; padding:4px 9px; border-radius:4px; }"
+                "QPushButton:hover { background:#475569; }"
+            )
+            self.btn_back_portal.clicked.connect(self._handle_back_to_portal)
+            h_lay.addWidget(self.btn_back_portal)
 
         self.title_lbl = QtWidgets.QLabel("")
         self.title_lbl.setObjectName("HeaderTitle")
@@ -682,6 +723,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.settings_tab = SettingsTab(
             get_state=lambda: self.state,
             on_state_changed=self._on_state_changed,
+            get_state_dir=lambda: self.state_dir,
         )
         self.history_tab = HistoryTab(
             get_state_dir=lambda: self.state_dir,
@@ -823,6 +865,13 @@ class MainWindow(QtWidgets.QMainWindow):
         c_idx = max(1, int(cycle_idx))
         if getattr(self, "_syncing_cycle", False):
             return
+        _cs, ce = cycle_date_range(c_idx)
+        target_ym = (ce.year, ce.month)
+        if target_ym != (self.current_year, self.current_month):
+            target_path = state_path_for_month(self.state_dir, target_ym[0], target_ym[1])
+            if target_path.exists():
+                self.switch_month(target_ym[0], target_ym[1], target_cycle=c_idx)
+                return
         self._syncing_cycle = True
         try:
             populated = self._maybe_populate_cycle_from_default_template(c_idx)
@@ -1024,6 +1073,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.btn_retry_load.setVisible(False)
             self.btn_backup_rebuild.setVisible(False)
             self.error_banner.setVisible(True)
+        elif self._authority_load_error is not None:
+            self.error_banner_lbl.setText(f"⚠️ {self._authority_load_error}")
+            self.btn_retry_load.setVisible(False)
+            self.btn_backup_rebuild.setVisible(False)
+            self.error_banner.setVisible(True)
         else:
             self.error_banner.setVisible(False)
 
@@ -1134,7 +1188,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if ym and (ym[0], ym[1]) != (self.current_year, self.current_month):
             self.switch_month(ym[0], ym[1])
 
-    def switch_month(self, year: int, month: int) -> None:
+    def switch_month(self, year: int, month: int, *, target_cycle: Optional[int] = None) -> None:
         self.save_current_state()
         self.current_year = int(year)
         self.current_month = int(month)
@@ -1142,7 +1196,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.state = self._load_or_init_month(self.current_year, self.current_month)
         self.result = self._deserialize_result(self.state.last_result)
         self.prev_result = self._deserialize_result(self.state.prev_result)
-        self._on_active_cycle_changed(default_cycle_index_for_state(self.state))
+        next_cycle = target_cycle if target_cycle is not None else default_cycle_index_for_state(self.state)
+        self._on_active_cycle_changed(next_cycle)
         self.refresh_all()
 
     def create_future_months(
@@ -2228,6 +2283,7 @@ def run_qt_app(
     show_splash: bool = True,
     require_start_click: bool = True,
     exec_loop: Optional[bool] = None,
+    use_guided_portal: bool = True,
 ) -> int:
     """Launch the cross-platform PySide6 native desktop application."""
     from app_startup import (
@@ -2266,7 +2322,12 @@ def run_qt_app(
             splash.show()
             app.processEvents()
 
-        win = MainWindow(state_dir=state_dir, auto_solve_on_empty=True)
+        if use_guided_portal:
+            from .guided_portal import GuidedPortalWindow
+
+            win: QtWidgets.QWidget = GuidedPortalWindow(state_dir=state_dir)
+        else:
+            win = MainWindow(state_dir=state_dir, auto_solve_on_empty=True)
         if splash is not None:
             wait_remaining_splash(
                 splash_start_ts if splash_start_ts is not None else time.monotonic(),

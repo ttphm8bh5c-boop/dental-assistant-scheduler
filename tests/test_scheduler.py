@@ -8368,5 +8368,1615 @@ class TestFourWeekScopeRegression(unittest.TestCase):
                     self.assertTrue(r_ext1.formal_passed, r_ext1.formal_status_message)
 
 
+class TestGuidedPortalFork(unittest.TestCase):
+    def test_guided_portal_role_flow_special_leave_priority_partial_lock_and_leader_overview(self):
+        import datetime as dt
+        import sys
+        from PySide6 import QtCore, QtWidgets
+        from dental_scheduler.models import (
+            create_demo_state,
+            is_assistant_cycle_locked,
+            load_state,
+            save_state,
+            state_path_for_month,
+        )
+        from dental_scheduler.qt_ui.guided_portal import (
+            GuidedPortalWindow,
+            PAGE_ASSISTANT,
+            PAGE_HOME,
+            PAGE_PICKER,
+            _PinPromptDialog,
+        )
+        from dental_scheduler.qt_ui.theme import build_app_stylesheet
+
+        app = QtWidgets.QApplication.instance()
+        if app is None:
+            app = QtWidgets.QApplication(sys.argv[:1])
+        app.setStyle("Fusion")
+        app.setStyleSheet(build_app_stylesheet(1.0))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_dir = Path(tmpdir)
+            st_init = create_demo_state()
+            aria_init = st_init.assistants["Aria"]
+            aria_init.scheduled_off_dates.clear()
+            aria_init.annual_leave_dates.clear()
+            st_init.assistant_cycle_locks.pop("Aria", None)
+            state_file = state_path_for_month(state_dir, st_init.year, st_init.month)
+            save_state(st_init, str(state_file))
+
+            portal = GuidedPortalWindow(state_dir=state_dir, show_popups=False)
+            mw = None
+            try:
+                portal.show()
+                app.processEvents()
+
+                # 1) Home page: btn_role_assistant strictly above btn_role_leader
+                self.assertEqual(portal.stack.currentIndex(), PAGE_HOME)
+                self.assertTrue(portal.btn_role_assistant.isVisible())
+                self.assertTrue(portal.btn_role_leader.isVisible())
+                self.assertLess(portal.btn_role_assistant.y(), portal.btn_role_leader.y())
+
+                # 2) Clicking 助理專用 opens picker; selecting Aria opens Aria-only 4-week calendar
+                portal.btn_role_assistant.click()
+                app.processEvents()
+                self.assertEqual(portal.stack.currentIndex(), PAGE_PICKER)
+                self.assertIn("Aria", portal._picker_buttons)
+
+                def _enter_aria_pin() -> None:
+                    for w in app.topLevelWidgets():
+                        if isinstance(w, _PinPromptDialog) and w.isVisible():
+                            w.pin_edit.setText("0000")
+                            w.try_accept()
+                            return
+                    QtCore.QTimer.singleShot(50, _enter_aria_pin)
+
+                QtCore.QTimer.singleShot(50, _enter_aria_pin)
+                portal._picker_buttons["Aria"].click()
+                app.processEvents()
+                self.assertEqual(portal.stack.currentIndex(), PAGE_ASSISTANT)
+                self.assertIn("Aria", portal.asst_header_lbl.text())
+                self.assertEqual(len(portal._cal_cells), 28)
+                self.assertEqual(len(portal.page_assistant.findChildren(QtWidgets.QComboBox)), 0)
+                other_names = [n for n in st_init.assistants.keys() if n != "Aria"]
+                page2_btn_texts = [b.text() for b in portal.page_assistant.findChildren(QtWidgets.QPushButton)]
+                for other_n in other_names:
+                    self.assertFalse(any(other_n in t for t in page2_btn_texts), f"Unexpected {other_n} on Page 2")
+
+                # 3) Purple 排休 toggle & red 特休 toggle match v1.1 rules (max 1 排休/week, Sunday rejected)
+                self.assertEqual(dt.date(2027, 1, 3).weekday(), 6)  # Sunday
+                self.assertFalse(portal.click_date("2027-01-03"))
+                portal.set_click_mode("annual_leave")
+                self.assertFalse(portal.click_date("2027-01-03"))
+
+                portal.set_click_mode("scheduled_off")
+                self.assertTrue(portal.click_date("2027-01-04"))
+                self.assertIn("2027-01-04", portal.state.assistants["Aria"].scheduled_off_dates)
+                # Same Sun-Sat week: selecting 2027-01-05 replaces 2027-01-04 (max 1/week)
+                self.assertTrue(portal.click_date("2027-01-05"))
+                self.assertNotIn("2027-01-04", portal.state.assistants["Aria"].scheduled_off_dates)
+                self.assertIn("2027-01-05", portal.state.assistants["Aria"].scheduled_off_dates)
+
+                # 4) 特休優先: clicking 2027-01-05 in red 特休 mode cancels 排休, sets 特休, shows reminder
+                portal.set_click_mode("annual_leave")
+                self.assertTrue(portal.click_date("2027-01-05"))
+                app.processEvents()
+                aria_st = portal.state.assistants["Aria"]
+                self.assertNotIn("2027-01-05", aria_st.scheduled_off_dates)
+                self.assertIn("2027-01-05", aria_st.annual_leave_dates)
+                self.assertTrue(portal.reminder_banner.isVisible())
+                self.assertIn("特休優先", portal.reminder_banner.text())
+
+                # Clicking 2027-01-05 in purple 排休 mode does NOT overwrite red 特休
+                portal.set_click_mode("scheduled_off")
+                self.assertFalse(portal.click_date("2027-01-05"))
+                self.assertIn("2027-01-05", aria_st.annual_leave_dates)
+                self.assertNotIn("2027-01-05", aria_st.scheduled_off_dates)
+
+                # 5) Partial submit & lock: 2/4 排休 + 1 特休 -> submit_and_lock(confirm_partial=True)
+                self.assertTrue(portal.click_date("2027-01-12"))
+                self.assertTrue(portal.click_date("2027-01-19"))
+                self.assertTrue(portal.submit_and_lock(confirm_partial=True))
+                app.processEvents()
+                self.assertEqual(portal.stack.currentIndex(), PAGE_HOME)
+
+                disk_state = load_state(str(state_file))
+                self.assertTrue(is_assistant_cycle_locked(disk_state, "Aria", 1))
+                self.assertEqual(
+                    sorted(d for d in disk_state.assistants["Aria"].scheduled_off_dates if "2026-12-27" <= d <= "2027-01-23"),
+                    ["2027-01-12", "2027-01-19"],
+                )
+                self.assertEqual(
+                    sorted(d for d in disk_state.assistants["Aria"].annual_leave_dates if "2026-12-27" <= d <= "2027-01-23"),
+                    ["2027-01-05"],
+                )
+                # Re-opening locked assistant blocks subsequent 排休 and 特休 clicks
+                portal.open_assistant("Aria")
+                app.processEvents()
+                portal.set_click_mode("scheduled_off")
+                self.assertFalse(portal.click_date("2027-01-06"))
+                portal.set_click_mode("annual_leave")
+                self.assertFalse(portal.click_date("2027-01-06"))
+
+                # 6) Leader view 一目瞭然: open_leader_mode reloads from disk, shows Aria locked 2/4 + 1, can unlock
+                mw = portal.open_leader_mode()
+                app.processEvents()
+                cal = mw.calendar_tab
+                cal.set_calendar_mode("assistant")
+                app.processEvents()
+
+                self.assertTrue(bool(cal._assistant_status_chips["Aria"].property("cycle_locked")))
+                self.assertLess(cal._unlocked_chip_row_widget.y(), cal._locked_chip_row_widget.y())
+                tbl = cal.team_leave_overview_table
+                aria_row = next(
+                    (r for r in range(tbl.rowCount()) if tbl.item(r, 0) and tbl.item(r, 0).text() == "Aria"),
+                    None,
+                )
+                self.assertIsNotNone(aria_row)
+                self.assertEqual(aria_row, tbl.rowCount() - 1)  # Locked Aria is sorted below unlocked assistants
+                self.assertIn("已鎖定", tbl.item(aria_row, 1).text())
+                self.assertIn("2/4", tbl.item(aria_row, 2).text())
+                self.assertIn("1", tbl.item(aria_row, 3).text())
+
+                # Leader unlocks Aria cleanly -> Aria moves back up to unlocked rows
+                cal.select_assistant("Aria")
+                app.processEvents()
+                cal.btn_lock_week.click()
+                app.processEvents()
+                self.assertFalse(is_assistant_cycle_locked(mw.state, "Aria", 1))
+                self.assertFalse(bool(cal._assistant_status_chips["Aria"].property("cycle_locked")))
+                aria_row_after = next(
+                    (r for r in range(tbl.rowCount()) if tbl.item(r, 0) and tbl.item(r, 0).text() == "Aria"),
+                    None,
+                )
+                self.assertIsNotNone(aria_row_after)
+                self.assertLess(aria_row_after, aria_row)
+                self.assertIn("未鎖定", tbl.item(aria_row_after, 1).text())
+            finally:
+                if mw is not None:
+                    mw.close()
+                    mw.deleteLater()
+                portal.close()
+                portal.deleteLater()
+                app.processEvents()
+
+    def test_startup_syncs_scheduling_assistant_roster_add_remove_and_trainee(self):
+        import os
+        import sys
+        import time
+        from PySide6 import QtWidgets
+        from dental_scheduler.models import (
+            Assistant,
+            create_demo_state,
+            create_month_state_from_template,
+            load_state,
+            save_state,
+            set_assistant_scheduled_off,
+        )
+        from dental_scheduler.qt_ui.guided_portal import GuidedPortalWindow, PAGE_HOME
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            st_jan = create_demo_state()
+            set_assistant_scheduled_off(st_jan.assistants["Aria"], "2027-01-12", True)
+            p_jan = root / "state.json"
+            save_state(st_jan, str(p_jan))
+
+            st_feb = create_month_state_from_template(st_jan, 2027, 2, copy_weekday_pattern=False)
+            st_feb.assistants["Kelly"] = Assistant(name="Kelly", active=True, archived=False, is_trainee=False)
+            st_feb.assistants["Intern"] = Assistant(name="Intern", active=True, archived=False, is_trainee=True)
+            st_feb.assistants["Tina"].active = False
+            st_feb.assistants["Zoey"].archived = True
+            p_feb = root / "state_2027_02.json"
+            save_state(st_feb, str(p_feb))
+            # Ensure Feb state has strictly newer mtime than Jan state
+            now_ns = time.time_ns() + 2_000_000_000
+            os.utime(p_feb, ns=(now_ns, now_ns))
+
+            portal = GuidedPortalWindow(state_dir=root, show_popups=False)
+            try:
+                app.processEvents()
+                # Immediately synced on startup
+                self.assertIn("Kelly", portal._picker_buttons)
+                self.assertNotIn("Tina", portal._picker_buttons)
+                self.assertNotIn("Zoey", portal._picker_buttons)
+                self.assertNotIn("Intern", portal._picker_buttons)
+
+                # Non-scheduling assistants cannot be opened
+                portal.open_assistant("Tina")
+                self.assertEqual(portal.stack.currentIndex(), PAGE_HOME)
+                portal.open_assistant("Intern")
+                self.assertEqual(portal.stack.currentIndex(), PAGE_HOME)
+
+                # Existing leave data for Aria preserved losslessly
+                reloaded_jan = load_state(str(p_jan))
+                self.assertIn("Kelly", reloaded_jan.assistants)
+                self.assertIn("2027-01-12", reloaded_jan.assistants["Aria"].scheduled_off_dates)
+            finally:
+                portal.close()
+                portal.deleteLater()
+                app.processEvents()
+
+    def test_pin_authentication_for_assistants_4_digit_and_leader_6_digit(self):
+        import sys
+        from PySide6 import QtWidgets
+        from dental_scheduler.models import (
+            DEFAULT_ASSISTANT_PIN,
+            DEFAULT_LEADER_PIN,
+            compute_state_fingerprint,
+            create_demo_state,
+            save_state,
+            validate_pin,
+            verify_assistant_pin,
+            verify_leader_pin,
+        )
+        from dental_scheduler.qt_ui.guided_portal import (
+            GuidedPortalWindow,
+            PAGE_ASSISTANT,
+            PAGE_HOME,
+            PAGE_PICKER,
+            _PinPromptDialog,
+        )
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            st = create_demo_state()
+            for a in st.assistants.values():
+                self.assertEqual(a.pin, DEFAULT_ASSISTANT_PIN)
+            self.assertEqual(st.leader_pin, DEFAULT_LEADER_PIN)
+
+            fp_before = compute_state_fingerprint(st)
+            st.assistants["Aria"].pin = "2468"
+            st.leader_pin = "135790"
+            self.assertEqual(compute_state_fingerprint(st), fp_before)
+
+            with self.assertRaises(ValueError):
+                validate_pin("12a4", 4, "pin")
+            with self.assertRaises(ValueError):
+                validate_pin("000", 4, "pin")
+            with self.assertRaises(ValueError):
+                validate_pin("00000", 6, "leader_pin")
+
+            save_state(st, str(root / "state.json"))
+            portal = GuidedPortalWindow(state_dir=root, show_popups=False)
+            mw = None
+            try:
+                portal.open_assistant_picker()
+                app.processEvents()
+
+                # Assistant wrong PINs rejected, stays on picker
+                self.assertFalse(portal.verify_and_open_assistant("Aria", "0000"))
+                self.assertFalse(portal.verify_and_open_assistant("Aria", "123"))
+                self.assertEqual(portal.stack.currentIndex(), PAGE_PICKER)
+
+                # Correct custom 4-digit PIN opens Aria's calendar
+                self.assertTrue(portal.verify_and_open_assistant("Aria", "2468"))
+                self.assertEqual(portal.stack.currentIndex(), PAGE_ASSISTANT)
+
+                # Other assistant still defaults to "0000"
+                portal.open_assistant_picker()
+                self.assertFalse(portal.verify_and_open_assistant("Emily", "9999"))
+                self.assertTrue(portal.verify_and_open_assistant("Emily", "0000"))
+                self.assertEqual(portal.stack.currentIndex(), PAGE_ASSISTANT)
+
+                # PinPromptDialog rejects wrong PIN with error label and accepts right PIN
+                dlg = _PinPromptDialog(
+                    portal,
+                    title="Aria 身份驗證",
+                    subtitle="測試密碼視窗",
+                    expected_len=4,
+                    verify_fn=lambda p: verify_assistant_pin(portal.state, "Aria", p),
+                )
+                dlg.pin_edit.setText("0000")
+                self.assertFalse(dlg.try_accept())
+                self.assertFalse(dlg.err_lbl.isHidden())
+                self.assertEqual(dlg.pin_edit.text(), "")
+                dlg.pin_edit.setText("2468")
+                self.assertTrue(dlg.try_accept())
+                dlg.close()
+
+                # Leader wrong 6-digit PIN rejected, custom 6-digit PIN opens MainWindow
+                portal.open_home()
+                self.assertIsNone(portal.verify_and_open_leader("000000"))
+                self.assertIsNone(portal.verify_and_open_leader("0000"))
+                self.assertEqual(portal.stack.currentIndex(), PAGE_HOME)
+
+                mw = portal.verify_and_open_leader("135790")
+                self.assertIsNotNone(mw)
+                self.assertTrue(verify_leader_pin(mw.state, "135790"))
+            finally:
+                if mw is not None:
+                    mw.close()
+                    mw.deleteLater()
+                portal.close()
+                portal.deleteLater()
+                app.processEvents()
+
+    def test_round1_audit_regressions_corrupt_guard_authority_privacy_keyboard_responsive_and_overview(self):
+        import os
+        import sys
+        import time
+        from PySide6 import QtCore, QtGui, QtTest, QtWidgets
+        from dental_scheduler.models import (
+            Assistant,
+            apply_roster_and_credentials_to_state,
+            create_demo_state,
+            is_assistant_cycle_locked,
+            load_roster_authority,
+            save_roster_authority,
+            save_state,
+            set_assistant_annual_leave,
+            set_assistant_cycle_locked,
+            set_assistant_scheduled_off,
+            set_week_locked,
+            weeks_in_cycle,
+        )
+        from dental_scheduler.qt_ui.guided_portal import GuidedPortalWindow
+        from dental_scheduler.qt_ui.main_window import MainWindow
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+
+        # 1) Finding 1: Corrupt state file is preserved and writes are blocked
+        with tempfile.TemporaryDirectory() as tmp1:
+            r1 = Path(tmp1)
+            corrupt_path = r1 / "state.json"
+            corrupt_bytes = "{broken json"
+            corrupt_path.write_text(corrupt_bytes, encoding="utf-8")
+            p1 = GuidedPortalWindow(state_dir=r1, show_popups=False)
+            try:
+                self.assertIsNotNone(p1._corrupt_file_guard)
+                self.assertEqual(corrupt_path.read_text(encoding="utf-8"), corrupt_bytes)
+                self.assertFalse(p1._save_current_state())
+                self.assertFalse(p1.click_date("2027-01-04"))
+                self.assertFalse(p1.submit_and_lock(confirm_partial=True))
+                self.assertEqual(corrupt_path.read_text(encoding="utf-8"), corrupt_bytes)
+            finally:
+                p1.close()
+                p1.deleteLater()
+                app.processEvents()
+
+        # 2) Finding 2 & 3: Roster removal archives while preserving leave & pruning orphan locks;
+        #    expanding eligibility preserves previous individual locks & clears team weekly_off_locks.
+        st_sync = create_demo_state()
+        set_assistant_scheduled_off(st_sync.assistants["Aria"], "2027-01-04", True)
+        set_assistant_annual_leave(st_sync.assistants["Aria"], "2027-01-05", True)
+        for a in [x for x in st_sync.active_assistants() if not getattr(x, "is_trainee", False)]:
+            set_assistant_cycle_locked(st_sync, a.name, 1, True)
+        for wk in weeks_in_cycle(1):
+            set_week_locked(st_sync, wk, True)
+        st_sync.assistant_cycle_locks["GhostUser"] = [1]
+
+        src_assts = {k: v for k, v in st_sync.assistants.items() if k != "Aria"}
+        src_assts["Kelly"] = Assistant(name="Kelly", active=True, archived=False, is_trainee=False)
+        apply_roster_and_credentials_to_state(st_sync, leader_pin=st_sync.leader_pin, src_assistants=src_assts)
+
+        self.assertIn("Aria", st_sync.assistants)
+        self.assertTrue(st_sync.assistants["Aria"].archived)
+        self.assertFalse(st_sync.assistants["Aria"].active)
+        self.assertIn("2027-01-04", st_sync.assistants["Aria"].scheduled_off_dates)
+        self.assertIn("2027-01-05", st_sync.assistants["Aria"].annual_leave_dates)
+        self.assertNotIn("GhostUser", st_sync.assistant_cycle_locks)
+        self.assertFalse(is_assistant_cycle_locked(st_sync, "Kelly", 1))
+        self.assertTrue(is_assistant_cycle_locked(st_sync, "Emily", 1))
+
+        # 3) Finding 4 & 5: Authoritative shared record overrides older-month saves and finalized startup PINs
+        with tempfile.TemporaryDirectory() as tmp2:
+            r2 = Path(tmp2)
+            st_fin = create_demo_state()
+            st_fin.finalized = True
+            save_state(st_fin, str(r2 / "state.json"))
+
+            st_auth = create_demo_state()
+            st_auth.assistants["Aria"].pin = "2468"
+            st_auth.leader_pin = "135790"
+            save_roster_authority(r2, st_auth)
+            self.assertIsNotNone(load_roster_authority(r2))
+
+            # Save an older month with default PINs; must NOT roll back portal_authority.json
+            st_old = create_demo_state()
+            p_old = r2 / "state_2027_01.json"
+            save_state(st_old, str(p_old))
+            now_ns = time.time_ns() + 3_000_000_000
+            os.utime(p_old, ns=(now_ns, now_ns))
+
+            p2 = GuidedPortalWindow(state_dir=r2, show_popups=False)
+            try:
+                # Superseded PINs rejected even though state.json is finalized
+                self.assertFalse(p2._verify_assistant_credential("Aria", "0000"))
+                self.assertTrue(p2._verify_assistant_credential("Aria", "2468"))
+                self.assertFalse(p2._verify_leader_credential("000000"))
+                self.assertTrue(p2._verify_leader_credential("135790"))
+            finally:
+                p2.close()
+                p2.deleteLater()
+                app.processEvents()
+
+        # 4) Finding 6, 7, 8, 9, 10, 11: Picker privacy, keyboard cell editing, responsive width,
+        #    SettingsTab PIN masking, CalendarTab tooltips/scroll, MainWindow back-to-portal save guard.
+        with tempfile.TemporaryDirectory() as tmp3:
+            r3 = Path(tmp3)
+            st3 = create_demo_state()
+            set_assistant_scheduled_off(st3.assistants["Emily"], "2027-01-04", True)
+            set_assistant_annual_leave(st3.assistants["Emily"], "2027-01-05", True)
+            save_state(st3, str(r3 / "state.json"))
+
+            p3 = GuidedPortalWindow(state_dir=r3, show_popups=False)
+            mw3 = None
+            try:
+                p3.show()
+                p3.open_assistant_picker()
+                app.processEvents()
+
+                # Finding 6: Picker buttons do NOT leak leave counts or lock state
+                emily_btn_txt = p3._picker_buttons["Emily"].text()
+                self.assertIn("Emily", emily_btn_txt)
+                self.assertNotIn("排休", emily_btn_txt)
+                self.assertNotIn("特休", emily_btn_txt)
+                self.assertNotIn("已鎖定", emily_btn_txt)
+                self.assertNotIn("未鎖定", emily_btn_txt)
+
+                # Finding 7: Keyboard Space toggles leave & arrow navigates
+                p3.open_assistant("Aria")
+                app.processEvents()
+                cell_mon = p3._cal_cells["2027-01-04"]
+                self.assertEqual(cell_mon.focusPolicy(), QtCore.Qt.FocusPolicy.StrongFocus)
+                self.assertIn("2027-01-04", cell_mon.accessibleName())
+                cell_mon.setFocus()
+                app.processEvents()
+                QtTest.QTest.keyClick(cell_mon, QtCore.Qt.Key.Key_Space)
+                app.processEvents()
+                self.assertIn("2027-01-04", p3.state.assistants["Aria"].scheduled_off_dates)
+                QtTest.QTest.keyClick(cell_mon, QtCore.Qt.Key.Key_Right)
+                app.processEvents()
+                self.assertTrue(p3._cal_cells["2027-01-05"].hasFocus())
+
+                # Finding 9: Portal can resize below 960px without forcing 1080px width
+                p3.resize(900, 650)
+                app.processEvents()
+                self.assertLessEqual(p3.width(), 950)
+                self.assertEqual(
+                    p3._asst_body_layout.direction(),
+                    QtWidgets.QBoxLayout.Direction.TopToBottom,
+                )
+
+                # Finding 8, 10, 11 in MainWindow
+                back_called = {"count": 0}
+                mw3 = MainWindow(
+                    state_dir=r3,
+                    auto_solve_on_empty=False,
+                    show_error_popup=False,
+                    on_back_to_portal=lambda: back_called.__setitem__("count", back_called["count"] + 1),
+                )
+                mw3.show()
+                app.processEvents()
+
+                # Finding 10: CalendarTab overview table has tooltips and Interactive horizontal scrolling
+                cal3 = mw3.calendar_tab
+                cal3.set_calendar_mode("assistant")
+                app.processEvents()
+                tbl = cal3.team_leave_overview_table
+                self.assertEqual(
+                    tbl.horizontalHeader().sectionResizeMode(2),
+                    QtWidgets.QHeaderView.ResizeMode.Interactive,
+                )
+                self.assertTrue(bool(tbl.item(0, 2).toolTip()))
+
+                # Finding 8: SettingsTab PIN dialogs mask PINs with EchoMode.Password
+                seen_echo = {}
+
+                def _inspect_leader_pin_dlg() -> None:
+                    for w in app.topLevelWidgets():
+                        if isinstance(w, QtWidgets.QDialog) and w.isVisible():
+                            eds = w.findChildren(QtWidgets.QLineEdit)
+                            if eds:
+                                seen_echo["leader"] = eds[0].echoMode()
+                            w.reject()
+                            return
+
+                QtCore.QTimer.singleShot(50, _inspect_leader_pin_dlg)
+                mw3.settings_tab._open_leader_pin_dialog()
+                self.assertEqual(seen_echo.get("leader"), QtWidgets.QLineEdit.EchoMode.Password)
+
+                # Finding 11: _handle_back_to_portal blocks callback when save fails
+                mw3._corrupt_file_guard = mw3._current_state_path()
+                mw3._handle_back_to_portal()
+                self.assertEqual(back_called["count"], 0)
+            finally:
+                if mw3 is not None:
+                    mw3.close()
+                    mw3.deleteLater()
+                p3.close()
+                p3.deleteLater()
+                app.processEvents()
+
+    def test_picker_shows_bottom_color_legend_and_gray_vs_black_names(self):
+        import sys
+        from PySide6 import QtWidgets
+        from dental_scheduler.models import create_demo_state, save_state, set_assistant_cycle_locked
+        from dental_scheduler.qt_ui.guided_portal import GuidedPortalWindow
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            st = create_demo_state()
+            st.assistant_cycle_locks.clear()
+            save_state(st, str(root / "state.json"))
+
+            portal = GuidedPortalWindow(state_dir=root, show_popups=False)
+            try:
+                portal.show()
+                portal.open_assistant_picker()
+                app.processEvents()
+
+                legend_txt = portal.picker_color_legend_lbl.text()
+                self.assertTrue(portal.picker_color_legend_lbl.isVisible())
+                self.assertIn("黑色", legend_txt)
+                self.assertIn("未選擇排休", legend_txt)
+                self.assertIn("灰色", legend_txt)
+                self.assertIn("已完成選擇", legend_txt)
+                self.assertGreater(portal.picker_legend_box.y(), portal.picker_scroll.y())
+
+                self.assertFalse(bool(portal._picker_buttons["Aria"].property("off_completed")))
+                self.assertIn("#111827", portal._picker_buttons["Aria"].styleSheet())
+                self.assertFalse(bool(portal._picker_buttons["Emily"].property("off_completed")))
+                self.assertIn("#111827", portal._picker_buttons["Emily"].styleSheet())
+
+                # Lock Aria for active cycle -> Aria turns gray (#94A3B8), Emily stays black (#111827)
+                c_idx = int(portal._active_cycle)
+                set_assistant_cycle_locked(st, "Aria", c_idx, True)
+                save_state(st, str(root / "state.json"))
+                portal.open_assistant_picker()
+                app.processEvents()
+
+                self.assertTrue(bool(portal._picker_buttons["Aria"].property("off_completed")))
+                self.assertIn("#94A3B8", portal._picker_buttons["Aria"].styleSheet())
+                self.assertFalse(bool(portal._picker_buttons["Emily"].property("off_completed")))
+                self.assertIn("#111827", portal._picker_buttons["Emily"].styleSheet())
+
+                # Switching cycle combo to an unlocked cycle reverts Aria back to black
+                target_combo_idx = None
+                for i in range(portal.picker_cycle_cb.count()):
+                    if portal.picker_cycle_cb.itemData(i) != c_idx:
+                        target_combo_idx = i
+                        break
+                self.assertIsNotNone(target_combo_idx)
+                portal.picker_cycle_cb.setCurrentIndex(target_combo_idx)
+                app.processEvents()
+                self.assertFalse(bool(portal._picker_buttons["Aria"].property("off_completed")))
+                self.assertIn("#111827", portal._picker_buttons["Aria"].styleSheet())
+            finally:
+                portal.close()
+                portal.deleteLater()
+                app.processEvents()
+
+    def test_round2_audit_regressions_authority_patch_team_lock_toggle_finalized_io_and_800px(self):
+        import sys
+        from unittest import mock
+        from PySide6 import QtWidgets
+        from dental_scheduler.models import (
+            Assistant,
+            create_demo_state,
+            create_month_state_from_template,
+            is_assistant_cycle_locked,
+            is_week_locked,
+            load_roster_authority,
+            load_state,
+            save_roster_authority,
+            save_state,
+            set_week_locked,
+            weeks_in_cycle,
+        )
+        from dental_scheduler.qt_ui.guided_portal import GuidedPortalWindow, PAGE_ASSISTANT, PAGE_HOME, PAGE_PICKER
+        from dental_scheduler.qt_ui.main_window import MainWindow
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+
+        # 1 & 2 & 3) Authority patch on older month does not rollback newer credentials/roster,
+        # Settings Add/Reactivate breaks team locks, and _toggle_selected_asst persists to authority.
+        with tempfile.TemporaryDirectory() as tmp1:
+            r1 = Path(tmp1)
+            st_jan = create_demo_state()
+            for wk in weeks_in_cycle(1):
+                set_week_locked(st_jan, wk, True)
+            save_state(st_jan, str(r1 / "state.json"))
+
+            st_feb = create_month_state_from_template(st_jan, 2027, 2, copy_weekday_pattern=False)
+            st_feb.leader_pin = "654321"
+            st_feb.assistants["Emily"].pin = "7777"
+            save_state(st_feb, str(r1 / "state_2027_02.json"))
+            save_roster_authority(r1, st_feb)
+
+            mw = MainWindow(state_dir=r1, auto_solve_on_empty=False, show_error_popup=False)
+            try:
+                mw.settings_tab.refresh()
+                # Toggle Tina inactive via _toggle_selected_asst -> persisted in portal_authority.json
+                tina_row = None
+                for row in range(mw.settings_tab.asst_table.rowCount()):
+                    if mw.settings_tab.asst_table.item(row, 0).text() == "Tina":
+                        tina_row = row
+                        break
+                self.assertIsNotNone(tina_row)
+                mw.settings_tab.asst_table.selectRow(tina_row)
+                mw.settings_tab._toggle_selected_asst()
+                auth_after_toggle = load_roster_authority(r1)
+                self.assertFalse(auth_after_toggle["assistants"]["Tina"].active)
+                self.assertEqual(auth_after_toggle["leader_pin"], "654321")
+                self.assertEqual(auth_after_toggle["assistants"]["Emily"].pin, "7777")
+
+                # Add Kelly directly via SettingsTab commit helper on team-locked month -> team locks break
+                prev_el = mw.settings_tab._scheduling_eligible_names(mw.state)
+                mw.state.assistants["Kelly"] = Assistant(name="Kelly", active=True, archived=False, is_trainee=False)
+                mw.settings_tab._commit_assistant_mutation(mw.state, prev_el, ["Kelly"])
+                self.assertFalse(is_assistant_cycle_locked(mw.state, "Kelly", 1))
+                self.assertTrue(is_assistant_cycle_locked(mw.state, "Aria", 1))
+                self.assertFalse(any(is_week_locked(mw.state, wk) for wk in weeks_in_cycle(1)))
+                auth_after_add = load_roster_authority(r1)
+                self.assertIn("Kelly", auth_after_add["assistants"])
+                self.assertEqual(auth_after_add["leader_pin"], "654321")
+                self.assertEqual(auth_after_add["assistants"]["Emily"].pin, "7777")
+            finally:
+                mw.close()
+                mw.deleteLater()
+                app.processEvents()
+
+        # 4) Assistant absent from authority cannot authenticate with stale finalized-month PIN
+        with tempfile.TemporaryDirectory() as tmp2:
+            r2 = Path(tmp2)
+            st_fin = create_demo_state()
+            st_fin.finalized = True
+            save_state(st_fin, str(r2 / "state.json"))
+
+            st_auth = create_demo_state()
+            st_auth.assistants.pop("Aria", None)
+            save_roster_authority(r2, st_auth)
+
+            p2 = GuidedPortalWindow(state_dir=r2, show_popups=False)
+            try:
+                self.assertNotIn("Aria", [a.name for a in p2._scheduling_assistants()])
+                self.assertFalse(p2._verify_assistant_credential("Aria", "0000"))
+                self.assertFalse(p2.verify_and_open_assistant("Aria", "0000"))
+            finally:
+                p2.close()
+                p2.deleteLater()
+                app.processEvents()
+
+        # 5 & 6) Portal save failure retains state & blocks navigation until retry succeeds; 800x600 fits
+        with tempfile.TemporaryDirectory() as tmp3:
+            r3 = Path(tmp3)
+            st3 = create_demo_state()
+            st3.assistant_cycle_locks.clear()
+            save_state(st3, str(r3 / "state.json"))
+
+            p3 = GuidedPortalWindow(state_dir=r3, show_popups=False)
+            try:
+                p3.show()
+                for page_fn in (p3.open_home, p3.open_assistant_picker, lambda: p3.open_assistant("Aria")):
+                    page_fn()
+                    p3.resize(800, 600)
+                    app.processEvents()
+                    self.assertLessEqual(p3.width(), 800)
+                    self.assertLessEqual(p3.height(), 600)
+
+                p3.open_assistant("Aria")
+                p3.resize(800, 600)
+                app.processEvents()
+                self.assertGreaterEqual(p3.cal_scroll.viewport().height(), 250)
+                p3.resize(900, 650)
+                app.processEvents()
+                self.assertLessEqual(p3.width(), 900)
+                self.assertLessEqual(p3.height(), 650)
+                self.assertGreaterEqual(p3.cal_scroll.viewport().height(), 250)
+
+                with mock.patch("dental_scheduler.qt_ui.guided_portal.save_state", side_effect=OSError("disk full")):
+                    self.assertFalse(p3.click_date("2027-01-04"))
+                    self.assertTrue(p3._dirty_unsaved)
+                    ok_fail = p3.submit_and_lock(confirm_partial=True)
+                self.assertFalse(ok_fail)
+                self.assertTrue(p3._dirty_unsaved)
+                self.assertEqual(p3.stack.currentIndex(), PAGE_ASSISTANT)
+                self.assertTrue(p3.reminder_banner.isVisible())
+                self.assertTrue(p3.btn_submit_lock.isEnabled())
+
+                # Closing while dirty & disk failing is blocked by closeEvent
+                with mock.patch("dental_scheduler.qt_ui.guided_portal.save_state", side_effect=OSError("disk full")):
+                    closed = p3.close()
+                self.assertFalse(closed)
+                self.assertTrue(p3.isVisible())
+
+                # Navigation that would discard unsaved changes is blocked
+                p3.open_home()
+                self.assertEqual(p3.stack.currentIndex(), PAGE_ASSISTANT)
+                p3.open_assistant_picker()
+                self.assertEqual(p3.stack.currentIndex(), PAGE_ASSISTANT)
+
+                # Retry after disk recovers succeeds and returns to PAGE_HOME
+                ok_retry = p3.submit_and_lock(confirm_partial=True)
+                self.assertTrue(ok_retry)
+                self.assertFalse(p3._dirty_unsaved)
+                self.assertEqual(p3.stack.currentIndex(), PAGE_HOME)
+                reloaded = load_state(str(r3 / "state.json"))
+                self.assertTrue(is_assistant_cycle_locked(reloaded, "Aria", 1))
+            finally:
+                p3._dirty_unsaved = False
+                p3.close()
+                p3.deleteLater()
+                app.processEvents()
+
+        # Round 3 P1-1 & P2-5: New month init syncs authority & failed authority write rolls back live state
+        with tempfile.TemporaryDirectory() as tmp4:
+            r4 = Path(tmp4)
+            st_jan = create_demo_state()
+            save_state(st_jan, str(r4 / "state.json"))
+
+            st_auth = create_demo_state()
+            st_auth.leader_pin = "888888"
+            st_auth.assistants["Aria"].pin = "2468"
+            st_auth.assistants["Aria"].qualified_doctors = ["K"]
+            save_roster_authority(r4, st_auth)
+
+            mw4 = MainWindow(state_dir=r4, auto_solve_on_empty=False, show_error_popup=False)
+            try:
+                st_feb_new = mw4._load_or_init_month(2027, 2)
+                self.assertEqual(st_feb_new.leader_pin, "888888")
+                self.assertEqual(st_feb_new.assistants["Aria"].pin, "2468")
+                self.assertEqual(st_feb_new.assistants["Aria"].qualified_doctors, ["K"])
+
+                mw4.settings_tab.refresh()
+                aria_row = next(
+                    row
+                    for row in range(mw4.settings_tab.asst_table.rowCount())
+                    if mw4.settings_tab.asst_table.item(row, 0).text() == "Aria"
+                )
+                mw4.settings_tab.asst_table.selectRow(aria_row)
+                was_active = mw4.state.assistants["Aria"].active
+                with mock.patch("dental_scheduler.qt_ui.settings_tab.patch_roster_authority", side_effect=OSError("io fail")):
+                    mw4.settings_tab._toggle_selected_asst()
+                self.assertEqual(mw4.state.assistants["Aria"].active, was_active)
+            finally:
+                mw4.close()
+                mw4.deleteLater()
+                app.processEvents()
+
+    def test_leader_unlocked_above_locked_and_round4_p2_fixes(self):
+        import sys
+        from unittest import mock
+        from PySide6 import QtCore, QtWidgets
+        from dental_scheduler.models import (
+            apply_roster_and_credentials_to_state,
+            create_demo_state,
+            load_roster_authority,
+            save_roster_authority,
+            save_state,
+            set_assistant_cycle_locked,
+        )
+        from dental_scheduler.qt_ui.main_window import MainWindow
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+
+        # 1) Leader UI sorting: unlocked assistants above locked assistants (chips, table, combo)
+        with tempfile.TemporaryDirectory() as tmp1:
+            r1 = Path(tmp1)
+            st = create_demo_state()
+            st.assistant_cycle_locks.clear()
+            set_assistant_cycle_locked(st, "Aria", 1, True)
+            set_assistant_cycle_locked(st, "Emily", 1, True)
+            save_state(st, str(r1 / "state.json"))
+
+            mw = MainWindow(state_dir=r1, auto_solve_on_empty=False, show_error_popup=False)
+            try:
+                mw.show()
+                cal = mw.calendar_tab
+                cal.set_calendar_mode("assistant")
+                app.processEvents()
+
+                self.assertTrue(cal._unlocked_chip_row_widget.isVisible())
+                self.assertTrue(cal._locked_chip_row_widget.isVisible())
+                self.assertLess(cal._unlocked_chip_row_widget.y(), cal._locked_chip_row_widget.y())
+
+                tbl = cal.team_leave_overview_table
+                unlocked_rows = [r for r in range(tbl.rowCount()) if "未鎖定" in tbl.item(r, 1).text()]
+                locked_rows = [r for r in range(tbl.rowCount()) if "已鎖定" in tbl.item(r, 1).text()]
+                self.assertTrue(unlocked_rows and locked_rows)
+                self.assertLess(max(unlocked_rows), min(locked_rows))
+                self.assertEqual({tbl.item(r, 0).text() for r in locked_rows}, {"Aria", "Emily"})
+
+                combo_names = [cal.assistant_combo.itemData(i) for i in range(cal.assistant_combo.count())]
+                first_locked_idx = min(combo_names.index("Aria"), combo_names.index("Emily"))
+                for u_row in unlocked_rows:
+                    u_name = tbl.item(u_row, 0).text()
+                    self.assertLess(combo_names.index(u_name), first_locked_idx)
+            finally:
+                mw.close()
+                mw.deleteLater()
+                app.processEvents()
+
+        # 2) Round 4 P2 fixes: preferred_doctors/pairings sync, inline periods authority, dialog retry after failure
+        with tempfile.TemporaryDirectory() as tmp2:
+            r2 = Path(tmp2)
+            st2 = create_demo_state()
+            save_state(st2, str(r2 / "state.json"))
+
+            st_auth = create_demo_state()
+            st_auth.assistants["Aria"].preferred_doctors = ["K"]
+            st_auth.assistants["Aria"].preferred_pairings = ["Emily"]
+            save_roster_authority(r2, st_auth)
+
+            st_target = create_demo_state()
+            apply_roster_and_credentials_to_state(
+                st_target,
+                leader_pin=st_auth.leader_pin,
+                src_assistants=st_auth.assistants,
+            )
+            self.assertEqual(st_target.assistants["Aria"].preferred_doctors, ["K"])
+            self.assertEqual(st_target.assistants["Aria"].preferred_pairings, ["Emily"])
+
+            mw2 = MainWindow(state_dir=r2, auto_solve_on_empty=False, show_error_popup=False)
+            try:
+                mw2.settings_tab.refresh()
+                cb_am, _cb_pm, _cb_eve = mw2.settings_tab._asst_period_checks["Aria"]
+                cb_am.setChecked(False)
+
+                # Inline save failure restores state and retains checkbox for retry
+                with mock.patch("dental_scheduler.qt_ui.settings_tab.patch_roster_authority", side_effect=OSError("io fail")):
+                    mw2.settings_tab.save_assistant_periods(show_popup=False)
+                self.assertTrue(mw2.state.assistants["Aria"].can_morning)
+                self.assertFalse(cb_am.isChecked())
+
+                # Retry inline save succeeds and persists to authority
+                mw2.settings_tab.save_assistant_periods(show_popup=False)
+                self.assertFalse(mw2.state.assistants["Aria"].can_morning)
+                auth_now = load_roster_authority(r2)
+                self.assertFalse(auth_now["assistants"]["Aria"].can_morning)
+
+                # Dialog retry after authority write failure still writes new PIN to live state & authority
+                attempts = {"count": 0}
+                orig_patch = __import__("dental_scheduler.models", fromlist=["patch_roster_authority"]).patch_roster_authority
+
+                def _fail_once(*args, **kwargs):
+                    attempts["count"] += 1
+                    if attempts["count"] == 1:
+                        raise OSError("io fail once")
+                    return orig_patch(*args, **kwargs)
+
+                def _drive_dialog() -> None:
+                    for w in app.topLevelWidgets():
+                        if isinstance(w, QtWidgets.QDialog) and w.isVisible():
+                            eds = w.findChildren(QtWidgets.QLineEdit)
+                            # Pin field is 2nd line edit (after name_ed)
+                            eds[1].setText("4321")
+                            ok_btn = next(b for b in w.findChildren(QtWidgets.QPushButton) if b.text() == "存檔")
+                            ok_btn.click()  # fails first time -> dialog stays open
+                            app.processEvents()
+                            ok_btn.click()  # retries -> succeeds
+                            return
+                    QtCore.QTimer.singleShot(40, _drive_dialog)
+
+                QtCore.QTimer.singleShot(40, _drive_dialog)
+                with mock.patch("dental_scheduler.qt_ui.settings_tab.patch_roster_authority", side_effect=_fail_once):
+                    mw2.settings_tab._open_asst_dialog(mw2.state.assistants["Aria"])
+                self.assertEqual(attempts["count"], 2)
+                self.assertEqual(mw2.state.assistants["Aria"].pin, "4321")
+                self.assertEqual(load_roster_authority(r2)["assistants"]["Aria"].pin, "4321")
+            finally:
+                mw2.close()
+                mw2.deleteLater()
+                app.processEvents()
+
+    def test_future_cycle_leave_persists_to_target_month_and_syncs_to_leader(self):
+        import sys
+        from PySide6 import QtWidgets
+        from dental_scheduler.models import (
+            create_demo_state,
+            is_assistant_cycle_locked,
+            load_state,
+            save_state,
+        )
+        from dental_scheduler.qt_ui.guided_portal import GuidedPortalWindow
+        from dental_scheduler.qt_ui.main_window import MainWindow
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            st_jan = create_demo_state()
+            st_jan.assistant_cycle_locks.clear()
+            save_state(st_jan, str(root / "state.json"))
+
+            portal = GuidedPortalWindow(state_dir=root, show_popups=False)
+            mw = None
+            try:
+                portal.show()
+                portal.open_assistant_picker()
+                app.processEvents()
+
+                cycle2_idx = next(
+                    i for i in range(portal.picker_cycle_cb.count())
+                    if portal.picker_cycle_cb.itemData(i) == 2
+                )
+                portal.picker_cycle_cb.setCurrentIndex(cycle2_idx)
+                app.processEvents()
+
+                self.assertEqual(portal._active_cycle, 2)
+                self.assertEqual((portal.state.year, portal.state.month), (2027, 2))
+                self.assertTrue((root / "state_2027_02.json").exists())
+
+                self.assertTrue(portal.verify_and_open_assistant("Aria", "0000"))
+                app.processEvents()
+                self.assertTrue(portal.click_date("2027-02-01"))
+                self.assertTrue(portal.submit_and_lock(confirm_partial=True))
+
+                feb_saved = load_state(str(root / "state_2027_02.json"))
+                self.assertIn("2027-02-01", feb_saved.assistants["Aria"].scheduled_off_dates)
+                self.assertTrue(is_assistant_cycle_locked(feb_saved, "Aria", 2))
+
+                jan_saved = load_state(str(root / "state.json"))
+                self.assertNotIn("2027-02-01", jan_saved.assistants["Aria"].scheduled_off_dates)
+                self.assertFalse(is_assistant_cycle_locked(jan_saved, "Aria", 2))
+
+                mw = MainWindow(state_dir=root, auto_solve_on_empty=False, show_error_popup=False)
+                mw.state = mw._load_or_init_month(2027, 2)
+                self.assertIn("2027-02-01", mw.state.assistants["Aria"].scheduled_off_dates)
+                self.assertTrue(is_assistant_cycle_locked(mw.state, "Aria", 2))
+            finally:
+                if mw is not None:
+                    mw.close()
+                    mw.deleteLater()
+                portal.close()
+                portal.deleteLater()
+                app.processEvents()
+
+    def test_malformed_portal_authority_does_not_abort_startup(self):
+        import sys
+        from PySide6 import QtWidgets
+        from dental_scheduler.models import create_demo_state, save_state
+        from dental_scheduler.qt_ui.guided_portal import GuidedPortalWindow
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            st = create_demo_state()
+            save_state(st, str(root / "state.json"))
+            (root / "portal_authority.json").write_text("{broken", encoding="utf-8")
+
+            portal = GuidedPortalWindow(state_dir=root, show_popups=False)
+            try:
+                self.assertIsNotNone(portal._authority_load_error)
+                self.assertTrue(any(a.name == "Aria" for a in portal._scheduling_assistants()))
+            finally:
+                portal.close()
+                portal.deleteLater()
+                app.processEvents()
+
+    def test_round6_leader_cycle_switches_month_authority_error_isolated_and_cycle11_templates(self):
+        import sys
+        from PySide6 import QtWidgets
+        from dental_scheduler.models import (
+            create_demo_state,
+            create_month_state_from_template,
+            cycle_date_range,
+            is_assistant_cycle_locked,
+            load_default_assistant_leave_template,
+            load_default_doctor_schedule_template,
+            save_default_assistant_leave_template,
+            save_default_doctor_schedule_template,
+            save_state,
+            set_assistant_scheduled_off,
+        )
+        from dental_scheduler.qt_ui.guided_portal import GuidedPortalWindow
+        from dental_scheduler.qt_ui.main_window import MainWindow
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+
+        # 1) P1-1: Cycle 2 locked in portal -> Leader cycle switch to 2 switches month to 2027-02
+        with tempfile.TemporaryDirectory() as tmp1:
+            r1 = Path(tmp1)
+            st1 = create_demo_state()
+            st1.assistant_cycle_locks.clear()
+            save_state(st1, str(r1 / "state.json"))
+
+            portal = GuidedPortalWindow(state_dir=r1, show_popups=False)
+            mw = None
+            try:
+                portal.open_assistant_picker()
+                idx2 = next(i for i in range(portal.picker_cycle_cb.count()) if portal.picker_cycle_cb.itemData(i) == 2)
+                portal.picker_cycle_cb.setCurrentIndex(idx2)
+                portal.open_assistant("Aria")
+                self.assertTrue(portal.click_date("2027-01-25"))
+                self.assertTrue(portal.submit_and_lock(confirm_partial=True))
+
+                # Open Leader directly while portal is on Cycle 1 -> starts on Jan 2027,
+                # then switching Leader calendar cycle selector to 2 switches to Feb 2027!
+                mw = MainWindow(state_dir=r1, auto_solve_on_empty=False, show_error_popup=False)
+                self.assertEqual((mw.current_year, mw.current_month), (2027, 1))
+                mw.calendar_tab.select_cycle(2)
+                app.processEvents()
+                self.assertEqual((mw.current_year, mw.current_month), (2027, 2))
+                self.assertTrue(is_assistant_cycle_locked(mw.state, "Aria", 2))
+                self.assertIn("2027-01-25", mw.state.assistants["Aria"].scheduled_off_dates)
+            finally:
+                if mw is not None:
+                    mw.close()
+                    mw.deleteLater()
+                portal.close()
+                portal.deleteLater()
+                app.processEvents()
+
+        # 2) P1-2: Corrupt portal_authority.json does not flag healthy month corrupt or raise on init month
+        with tempfile.TemporaryDirectory() as tmp2:
+            r2 = Path(tmp2)
+            st2 = create_demo_state()
+            set_assistant_scheduled_off(st2.assistants["Aria"], "2027-01-12", True)
+            save_state(st2, str(r2 / "state.json"))
+            (r2 / "portal_authority.json").write_text("{broken", encoding="utf-8")
+
+            mw2 = MainWindow(state_dir=r2, auto_solve_on_empty=False, show_error_popup=False)
+            try:
+                self.assertIsNone(mw2._corrupt_file_guard)
+                self.assertIsNotNone(mw2._authority_load_error)
+                self.assertIn("2027-01-12", mw2.state.assistants["Aria"].scheduled_off_dates)
+                st_feb = mw2._load_or_init_month(2027, 2)
+                self.assertEqual((st_feb.year, st_feb.month), (2027, 2))
+            finally:
+                mw2.close()
+                mw2.deleteLater()
+                app.processEvents()
+
+        # 3) P2-3: Cycle 11 (2027-10-03..2027-10-30) receives saved doctor & leave templates
+        with tempfile.TemporaryDirectory() as tmp3:
+            r3 = Path(tmp3)
+            st3 = create_demo_state()
+            set_assistant_scheduled_off(st3.assistants["Aria"], "2027-01-04", True)
+            save_state(st3, str(r3 / "state.json"))
+            save_default_doctor_schedule_template(st3, r3, cycle_index=1)
+            save_default_assistant_leave_template(st3, r3, cycle_index=1)
+
+            st_oct = create_month_state_from_template(
+                st3,
+                2027,
+                10,
+                copy_weekday_pattern=True,
+                default_template=load_default_doctor_schedule_template(r3),
+                default_leave_template=load_default_assistant_leave_template(r3),
+                target_cycle_index=11,
+            )
+            cs11, ce11 = cycle_date_range(11)
+            c11_clinics = [c for c in st_oct.active_clinics() if cs11.isoformat() <= c.date <= ce11.isoformat()]
+            c11_offs = [d for d in st_oct.assistants["Aria"].scheduled_off_dates if cs11.isoformat() <= d <= ce11.isoformat()]
+            self.assertTrue(c11_clinics)
+            self.assertTrue(c11_offs)
+
+    def test_round7_leader_cycle2_edits_preserved_when_portal_creates_missing_feb_file(self):
+        import sys
+        from PySide6 import QtWidgets
+        from dental_scheduler.models import (
+            create_demo_state,
+            is_assistant_cycle_locked,
+            is_assistant_week_no_off,
+            is_week_locked,
+            load_state,
+            save_state,
+            set_assistant_annual_leave,
+            set_assistant_cycle_locked,
+            set_assistant_scheduled_off,
+            set_assistant_week_no_off,
+        )
+        from dental_scheduler.qt_ui.guided_portal import GuidedPortalWindow
+        from dental_scheduler.qt_ui.main_window import MainWindow
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            st_jan = create_demo_state()
+            st_jan.assistant_cycle_locks.clear()
+            save_state(st_jan, str(root / "state.json"))
+
+            mw = MainWindow(state_dir=root, auto_solve_on_empty=False, show_error_popup=False)
+            portal = None
+            try:
+                mw.calendar_tab.select_cycle(2)
+                app.processEvents()
+                # state_2027_02.json does not exist yet -> MainWindow remains on Jan
+                self.assertFalse((root / "state_2027_02.json").exists())
+                self.assertEqual((mw.current_year, mw.current_month), (2027, 1))
+
+                set_assistant_scheduled_off(mw.state.assistants["Aria"], "2027-02-04", True)
+                set_assistant_annual_leave(mw.state.assistants["Aria"], "2027-02-02", True)
+                set_assistant_week_no_off(mw.state, "Aria", "2027-02-07", True)
+                set_assistant_cycle_locked(mw.state, "Aria", 2, True)
+                mw.save_current_state()
+                mw.close()
+                mw.deleteLater()
+                mw = None
+                app.processEvents()
+
+                portal = GuidedPortalWindow(state_dir=root, show_popups=False)
+                portal.open_assistant_picker()
+                idx2 = next(
+                    i for i in range(portal.picker_cycle_cb.count())
+                    if portal.picker_cycle_cb.itemData(i) == 2
+                )
+                portal.picker_cycle_cb.setCurrentIndex(idx2)
+                app.processEvents()
+
+                feb_path = root / "state_2027_02.json"
+                self.assertTrue(feb_path.exists())
+                feb_disk = load_state(str(feb_path))
+                self.assertIn("2027-02-04", feb_disk.assistants["Aria"].scheduled_off_dates)
+                self.assertIn("2027-02-02", feb_disk.assistants["Aria"].annual_leave_dates)
+                self.assertTrue(is_assistant_week_no_off(feb_disk, "Aria", "2027-02-07"))
+                self.assertTrue(is_assistant_cycle_locked(feb_disk, "Aria", 2))
+                self.assertEqual(is_week_locked(feb_disk, "2027-02-07"), is_week_locked(load_state(str(root / "state.json")), "2027-02-07"))
+            finally:
+                if mw is not None:
+                    mw.close()
+                    mw.deleteLater()
+                if portal is not None:
+                    portal.close()
+                    portal.deleteLater()
+                app.processEvents()
+
+    def test_round7_cycle11_templates_populated_and_saved_with_cycle10_last_result_and_roster_diff(self):
+        import sys
+        from PySide6 import QtWidgets
+        from dental_scheduler.models import (
+            Assistant,
+            create_demo_state,
+            create_month_state_from_template,
+            cycle_date_range,
+            load_state,
+            save_default_assistant_leave_template,
+            save_default_doctor_schedule_template,
+            save_state,
+            set_assistant_scheduled_off,
+        )
+        from dental_scheduler.qt_ui.guided_portal import GuidedPortalWindow
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            st_jan = create_demo_state()
+            set_assistant_scheduled_off(st_jan.assistants["Aria"], "2027-01-04", True)
+            save_default_doctor_schedule_template(st_jan, root, cycle_index=1)
+            save_default_assistant_leave_template(st_jan, root, cycle_index=1)
+
+            # Create 2027-10 state WITHOUT Cycle 11 clinics/leaves, WITH Cycle 10 last_result
+            st_oct = create_month_state_from_template(
+                st_jan,
+                2027,
+                10,
+                copy_weekday_pattern=False,
+                default_template=None,
+                default_leave_template=None,
+                target_cycle_index=10,
+            )
+            st_oct.clinics = []
+            st_oct.last_result = {"clinic_assignments": {"2027-09-06_AM_I": ["Aria"]}}
+            save_state(st_oct, str(root / "state_2027_10.json"))
+
+            # Update Jan state roster so _sync_roster_from_latest_saved returns roster_changed=True
+            st_jan.assistants["NewHelper"] = Assistant(
+                name="NewHelper",
+                qualified_doctors=["I"],
+                is_independent=True,
+                weekly_target_clinics=8,
+            )
+            save_state(st_jan, str(root / "state.json"))
+
+            portal = GuidedPortalWindow(state_dir=root, show_popups=False)
+            try:
+                portal._active_cycle = 10
+                portal._reload_state()
+                portal.open_assistant_picker()
+                idx11 = next(
+                    i for i in range(portal.picker_cycle_cb.count())
+                    if portal.picker_cycle_cb.itemData(i) == 11
+                )
+                portal.picker_cycle_cb.setCurrentIndex(idx11)
+                app.processEvents()
+
+                cs11, ce11 = cycle_date_range(11)
+                cs_iso, ce_iso = cs11.isoformat(), ce11.isoformat()
+
+                # In-memory check
+                self.assertIn("NewHelper", portal.state.assistants)
+                self.assertTrue(any(cs_iso <= c.date <= ce_iso for c in portal.state.active_clinics()))
+                self.assertTrue(any(cs_iso <= d <= ce_iso for d in portal.state.assistants["Aria"].scheduled_off_dates))
+
+                # On-disk check (must be persisted even when roster_changed=True)
+                oct_disk = load_state(str(root / "state_2027_10.json"))
+                self.assertIn("NewHelper", oct_disk.assistants)
+                self.assertTrue(any(cs_iso <= c.date <= ce_iso for c in oct_disk.active_clinics()))
+                self.assertTrue(any(cs_iso <= d <= ce_iso for d in oct_disk.assistants["Aria"].scheduled_off_dates))
+            finally:
+                portal.close()
+                portal.deleteLater()
+                app.processEvents()
+
+    def test_round8_cycle2_data_recovered_from_jan_when_cycle3_visited_first(self):
+        import sys
+        from PySide6 import QtWidgets
+        from dental_scheduler.models import (
+            create_demo_state,
+            is_assistant_cycle_locked,
+            is_assistant_week_no_off,
+            load_state,
+            save_state,
+            set_assistant_annual_leave,
+            set_assistant_cycle_locked,
+            set_assistant_scheduled_off,
+            set_assistant_week_no_off,
+        )
+        from dental_scheduler.qt_ui.guided_portal import GuidedPortalWindow
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            st_jan = create_demo_state()
+            st_jan.assistant_cycle_locks.clear()
+            set_assistant_scheduled_off(st_jan.assistants["Aria"], "2027-02-04", True)
+            set_assistant_annual_leave(st_jan.assistants["Aria"], "2027-02-02", True)
+            set_assistant_week_no_off(st_jan, "Aria", "2027-02-07", True)
+            set_assistant_cycle_locked(st_jan, "Aria", 2, True)
+            st_jan.weekly_off_locks["2027-02-07"] = True
+            save_state(st_jan, str(root / "state.json"))
+
+            portal = GuidedPortalWindow(state_dir=root, show_popups=False)
+            try:
+                portal.open_assistant_picker()
+
+                def _select(cycle):
+                    idx = next(
+                        i for i in range(portal.picker_cycle_cb.count())
+                        if portal.picker_cycle_cb.itemData(i) == cycle
+                    )
+                    portal.picker_cycle_cb.setCurrentIndex(idx)
+                    app.processEvents()
+
+                _select(3)
+                self.assertTrue((root / "state_2027_03.json").exists())
+                self.assertFalse((root / "state_2027_02.json").exists())
+                _select(2)
+
+                feb_path = root / "state_2027_02.json"
+                self.assertTrue(feb_path.exists())
+                feb_disk = load_state(str(feb_path))
+                aria = feb_disk.assistants["Aria"]
+                self.assertIn("2027-02-04", aria.scheduled_off_dates)
+                self.assertIn("2027-02-02", aria.annual_leave_dates)
+                self.assertTrue(is_assistant_week_no_off(feb_disk, "Aria", "2027-02-07"))
+                self.assertTrue(is_assistant_cycle_locked(feb_disk, "Aria", 2))
+                self.assertTrue(bool(feb_disk.weekly_off_locks.get("2027-02-07")))
+                # Jan source must remain untouched
+                jan_disk = load_state(str(root / "state.json"))
+                self.assertIn("2027-02-04", jan_disk.assistants["Aria"].scheduled_off_dates)
+            finally:
+                portal.close()
+                portal.deleteLater()
+                app.processEvents()
+
+    def test_round8_cycle11_saved_cycle_result_keyed_by_first_week_skips_templates(self):
+        import sys
+        from PySide6 import QtWidgets
+        from dental_scheduler.models import (
+            create_demo_state,
+            create_month_state_from_template,
+            cycle_date_range,
+            load_state,
+            save_default_assistant_leave_template,
+            save_default_doctor_schedule_template,
+            save_state,
+            set_assistant_scheduled_off,
+            weeks_in_cycle,
+        )
+        from dental_scheduler.qt_ui.guided_portal import GuidedPortalWindow
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            st_jan = create_demo_state()
+            set_assistant_scheduled_off(st_jan.assistants["Aria"], "2027-01-04", True)
+            save_default_doctor_schedule_template(st_jan, root, cycle_index=1)
+            save_default_assistant_leave_template(st_jan, root, cycle_index=1)
+            save_state(st_jan, str(root / "state.json"))
+
+            first_wk = weeks_in_cycle(11)[0]
+            self.assertEqual(first_wk, "2027-10-03")
+            st_oct = create_month_state_from_template(
+                st_jan,
+                2027,
+                10,
+                copy_weekday_pattern=False,
+                default_template=None,
+                default_leave_template=None,
+                target_cycle_index=11,
+            )
+            st_oct.clinics = []
+            for a in st_oct.assistants.values():
+                a.scheduled_off_dates = []
+                a.annual_leave_dates = []
+            st_oct.assistant_cycle_locks.clear()
+            st_oct.cycle_results = {first_wk: {"clinic_assignments": {"2027-10-04_AM_I": ["Aria"]}}}
+            oct_path = root / "state_2027_10.json"
+            save_state(st_oct, str(oct_path))
+
+            portal = GuidedPortalWindow(state_dir=root, show_popups=False)
+            try:
+                self.assertFalse(portal._maybe_populate_cycle_from_templates(load_state(str(oct_path)), 11))
+                portal._active_cycle = 11
+                portal._reload_state()
+                cs11, ce11 = cycle_date_range(11)
+                cs_iso, ce_iso = cs11.isoformat(), ce11.isoformat()
+                self.assertFalse(any(cs_iso <= c.date <= ce_iso for c in portal.state.active_clinics()))
+                self.assertFalse(any(
+                    cs_iso <= d <= ce_iso for d in portal.state.assistants["Aria"].scheduled_off_dates
+                ))
+                oct_disk = load_state(str(oct_path))
+                self.assertFalse(any(cs_iso <= c.date <= ce_iso for c in oct_disk.active_clinics()))
+                self.assertIn(first_wk, oct_disk.cycle_results)
+            finally:
+                portal.close()
+                portal.deleteLater()
+                app.processEvents()
+
+    def test_round9_empty_cycle_result_entry_under_either_key_skips_templates(self):
+        import sys
+        from PySide6 import QtWidgets
+        from dental_scheduler.models import (
+            create_demo_state,
+            create_month_state_from_template,
+            load_state,
+            save_default_assistant_leave_template,
+            save_default_doctor_schedule_template,
+            save_state,
+            set_assistant_scheduled_off,
+            weeks_in_cycle,
+        )
+        from dental_scheduler.qt_ui.guided_portal import GuidedPortalWindow
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            st_jan = create_demo_state()
+            set_assistant_scheduled_off(st_jan.assistants["Aria"], "2027-01-04", True)
+            save_default_doctor_schedule_template(st_jan, root, cycle_index=1)
+            save_default_assistant_leave_template(st_jan, root, cycle_index=1)
+            save_state(st_jan, str(root / "state.json"))
+
+            first_wk = weeks_in_cycle(11)[0]
+            st_oct = create_month_state_from_template(
+                st_jan,
+                2027,
+                10,
+                copy_weekday_pattern=False,
+                default_template=None,
+                default_leave_template=None,
+                target_cycle_index=11,
+            )
+            st_oct.clinics = []
+            for a in st_oct.assistants.values():
+                a.scheduled_off_dates = []
+                a.annual_leave_dates = []
+            st_oct.assistant_cycle_locks.clear()
+            st_oct.cycle_results = {}
+            st_oct.last_result = None
+            oct_path = root / "state_2027_10.json"
+            save_state(st_oct, str(oct_path))
+
+            portal = GuidedPortalWindow(state_dir=root, show_popups=False)
+            try:
+                # Control: with no cycle_results key at all, templates are injected.
+                self.assertTrue(portal._maybe_populate_cycle_from_templates(load_state(str(oct_path)), 11))
+                # An empty-dict entry (falsy value) under either key style must still block injection.
+                for res_key in (first_wk, "11"):
+                    st_chk = load_state(str(oct_path))
+                    st_chk.cycle_results = {res_key: {}}
+                    self.assertFalse(
+                        portal._maybe_populate_cycle_from_templates(st_chk, 11),
+                        f"templates injected despite cycle_results key {res_key!r}",
+                    )
+                    self.assertEqual(st_chk.active_clinics(), [])
+            finally:
+                portal.close()
+                portal.deleteLater()
+                app.processEvents()
+
+    def test_round9_scheduled_off_click_clears_week_no_off_override(self):
+        import sys
+        from PySide6 import QtWidgets
+        from dental_scheduler.models import (
+            assistant_cycle_off_progress,
+            create_demo_state,
+            is_assistant_week_no_off,
+            load_state,
+            max_work_days_for_week,
+            save_state,
+            set_assistant_week_no_off,
+        )
+        from dental_scheduler.qt_ui.guided_portal import GuidedPortalWindow
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            st_jan = create_demo_state()
+            st_jan.assistant_cycle_locks.clear()
+            aria0 = st_jan.assistants["Aria"]
+            aria0.scheduled_off_dates.clear()
+            aria0.annual_leave_dates.clear()
+            set_assistant_week_no_off(st_jan, "Aria", "2027-01-03", True)
+            save_state(st_jan, str(root / "state.json"))
+
+            portal = GuidedPortalWindow(state_dir=root, show_popups=False)
+            try:
+                portal.show()
+                portal.open_assistant_picker()
+                app.processEvents()
+                self.assertTrue(portal.verify_and_open_assistant("Aria", "0000"))
+                app.processEvents()
+                self.assertTrue(is_assistant_week_no_off(portal.state, "Aria", "2027-01-03"))
+
+                portal.set_click_mode("scheduled_off")
+                self.assertTrue(portal.click_date("2027-01-04"))
+                self.assertFalse(is_assistant_week_no_off(portal.state, "Aria", "2027-01-03"))
+                self.assertTrue(portal.click_date("2027-01-04"))  # unselect
+                aria = portal.state.assistants["Aria"]
+                self.assertNotIn("2027-01-04", aria.scheduled_off_dates)
+                self.assertFalse(is_assistant_week_no_off(portal.state, "Aria", "2027-01-03"))
+                _done, _total, missing = assistant_cycle_off_progress(portal.state, aria, 1)
+                self.assertIn("2027-01-03", missing)
+                self.assertLess(max_work_days_for_week(portal.state, aria, "2027-01-03"), 6)
+
+                disk = load_state(str(root / "state.json"))
+                self.assertFalse(is_assistant_week_no_off(disk, "Aria", "2027-01-03"))
+            finally:
+                portal.close()
+                portal.deleteLater()
+                app.processEvents()
+
+    def test_round10_cycle2_clinics_saved_in_jan_carried_into_created_feb_file(self):
+        import sys
+        from PySide6 import QtWidgets
+        from dental_scheduler.models import (
+            ClinicSession,
+            copy_cycle_clinics,
+            create_demo_state,
+            cycle_date_range,
+            load_state,
+            save_default_doctor_schedule_template,
+            save_state,
+        )
+        from dental_scheduler.qt_ui.guided_portal import GuidedPortalWindow
+        from dental_scheduler.qt_ui.main_window import MainWindow
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+        cid = "2027-02-02_AM_K"
+        cs2, ce2 = cycle_date_range(2)
+        cs_iso, ce_iso = cs2.isoformat(), ce2.isoformat()
+
+        def _jan_with_cycle2_clinic():
+            st = create_demo_state()
+            st.assistant_cycle_locks.clear()
+            tpl_clinic = next(c for c in st.clinics if c.doctor_code == "K")
+            d = tpl_clinic.to_dict()
+            d.update(id=cid, date="2027-02-02", period="AM", cancelled=False, locked_assistants=["Aria"])
+            st.clinics.append(ClinicSession.from_dict(d))
+            return st
+
+        # Pure helper: copies in-range clinics, preserves locks, skips existing ids, never mutates source.
+        src = _jan_with_cycle2_clinic()
+        src_before = [c.to_dict() for c in src.clinics]
+        dst = create_demo_state()
+        dst.clinics = [c for c in dst.clinics if not (cs_iso <= c.date <= ce_iso)]
+        self.assertEqual(copy_cycle_clinics(src, dst, 2), 1)
+        self.assertEqual(copy_cycle_clinics(src, dst, 2), 0)
+        got = next(c for c in dst.clinics if c.id == cid)
+        self.assertEqual(got.locked_assistants, ["Aria"])
+        got.locked_assistants.append("Mia")
+        self.assertEqual([c.to_dict() for c in src.clinics], src_before)
+
+        for with_template in (False, True):
+            with self.subTest(with_template=with_template), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                st_jan = _jan_with_cycle2_clinic()
+                if with_template:
+                    save_default_doctor_schedule_template(create_demo_state(), root, cycle_index=1)
+                save_state(st_jan, str(root / "state.json"))
+                jan_bytes = (root / "state.json").read_bytes()
+                self.assertFalse((root / "state_2027_02.json").exists())
+
+                portal = None
+                mw = None
+                try:
+                    portal = GuidedPortalWindow(state_dir=root, show_popups=False)
+                    portal.open_assistant_picker()
+                    idx2 = next(
+                        i for i in range(portal.picker_cycle_cb.count())
+                        if portal.picker_cycle_cb.itemData(i) == 2
+                    )
+                    portal.picker_cycle_cb.setCurrentIndex(idx2)
+                    app.processEvents()
+
+                    feb_path = root / "state_2027_02.json"
+                    self.assertTrue(feb_path.exists())
+                    feb_disk = load_state(str(feb_path))
+                    feb_clinic = next((c for c in feb_disk.clinics if c.id == cid), None)
+                    self.assertIsNotNone(feb_clinic, "Cycle 2 clinic saved in Jan missing from new Feb file")
+                    self.assertEqual(feb_clinic.locked_assistants, ["Aria"])
+                    self.assertTrue(any(c.id == cid for c in portal.state.active_clinics()))
+                    # Saved clinics win over the template: cycle-2 clinics match Jan's exactly.
+                    self.assertEqual(
+                        sorted(c.id for c in feb_disk.clinics if cs_iso <= c.date <= ce_iso),
+                        sorted(c.id for c in st_jan.clinics if cs_iso <= c.date <= ce_iso),
+                    )
+                    self.assertEqual((root / "state.json").read_bytes(), jan_bytes)
+                    portal.close()
+                    portal.deleteLater()
+                    portal = None
+                    app.processEvents()
+
+                    mw = MainWindow(state_dir=root, auto_solve_on_empty=False, show_error_popup=False)
+                    mw.calendar_tab.select_cycle(2)
+                    app.processEvents()
+                    self.assertEqual((mw.current_year, mw.current_month), (2027, 2))
+                    self.assertTrue(any(c.id == cid for c in mw.state.active_clinics()))
+                finally:
+                    if portal is not None:
+                        portal.close()
+                        portal.deleteLater()
+                    if mw is not None:
+                        mw.close()
+                        mw.deleteLater()
+                    app.processEvents()
+
+    def test_round10_no_off_weeks_render_complete_in_weekly_cards_badges_and_segments(self):
+        import sys
+        from PySide6 import QtWidgets
+        from dental_scheduler.models import (
+            assistant_cycle_off_progress,
+            assistant_week_off_status,
+            create_demo_state,
+            save_state,
+            set_assistant_week_no_off,
+            weeks_in_cycle,
+        )
+        from dental_scheduler.qt_ui.guided_portal import GuidedPortalWindow
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            st_jan = create_demo_state()
+            st_jan.assistant_cycle_locks.clear()
+            st_jan.weekly_off_locks.clear()
+            aria0 = st_jan.assistants["Aria"]
+            aria0.scheduled_off_dates.clear()
+            aria0.annual_leave_dates.clear()
+            aria0.leave_locked = False
+            for wk in weeks_in_cycle(1):
+                set_assistant_week_no_off(st_jan, "Aria", wk, True)
+            save_state(st_jan, str(root / "state.json"))
+
+            portal = GuidedPortalWindow(state_dir=root, show_popups=False)
+            try:
+                portal.show()
+                portal.open_assistant_picker()
+                app.processEvents()
+                self.assertTrue(portal.verify_and_open_assistant("Aria", "0000"))
+                app.processEvents()
+                aria = portal.state.assistants["Aria"]
+                self.assertEqual(assistant_cycle_off_progress(portal.state, aria, 1), (4, 4, []))
+                for idx, wk in enumerate(weeks_in_cycle(1)):
+                    self.assertEqual(assistant_week_off_status(portal.state, aria, wk), "no_off")
+                    body = portal._week_card_bodies[idx].text()
+                    self.assertIn("特例不排休", body)
+                    self.assertNotIn("尚未選擇", body)
+                    self.assertIn("✔", portal._week_status_badges[idx].text())
+                    self.assertNotIn("#E2E8F0", portal._progress_segs[idx].styleSheet())
+                self.assertNotIn("尚未選擇", portal.summary_weeks_lbl.text())
+            finally:
+                portal.close()
+                portal.deleteLater()
+                app.processEvents()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

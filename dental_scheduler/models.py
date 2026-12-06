@@ -164,6 +164,18 @@ HARD_WEEKLY_MAX_HOURS = 40.0
 HOLIDAY_WEEKLY_CLINIC_CAP = HARD_HOLIDAY_WEEKLY_CLINIC_CAP
 SUPPORTED_HOLIDAY_YEARS = frozenset({2026, 2027})
 DEFAULT_NO_EVENING_ASSISTANTS = frozenset({"Ruby", "Lily"})
+DEFAULT_ASSISTANT_PIN = "0000"
+DEFAULT_LEADER_PIN = "000000"
+
+
+def validate_pin(raw: Any, expected_len: int, field_name: str = "密碼") -> str:
+    """Validate that `raw` is an ASCII numeric string of exact length `expected_len`."""
+    if isinstance(raw, bool) or not isinstance(raw, str):
+        raise ValueError(f"{field_name} 必須為 {expected_len} 位數字字串。")
+    s = raw.strip()
+    if len(s) != expected_len or not s.isascii() or not s.isdigit():
+        raise ValueError(f"{field_name} 必須為 {expected_len} 位數字（例如 {'0' * expected_len}）。")
+    return s
 DEFAULT_PENDING_ROSTER_NOTES: dict[str, str] = {
     "Lily": "待確認備註：週六不上班（預設不排晚診，週目標 10 診；手寫名冊判讀，待 Maggie 確認後轉成可用時段）",
     "Ruby": "待確認備註：可能只上早、午班，週六能否上會提前告知（預設不排晚診，週目標 10 診；待 Maggie 確認）",
@@ -1137,8 +1149,10 @@ class Assistant:
     preferred_pairings: list[str] = field(default_factory=list)
     pending_note: str = ""
     is_trainee: bool = False
+    pin: str = DEFAULT_ASSISTANT_PIN
 
     def __post_init__(self) -> None:
+        self.pin = validate_pin(self.pin, 4, f"助理 {self.name} pin")
         self.qualified_doctors = _dedupe_preserve_order(
             normalize_doctor_code(c) for c in self.qualified_doctors if str(c).strip()
         )
@@ -1183,6 +1197,8 @@ class Assistant:
         _require_list(sched_off_raw, f"助理 {name} scheduled_off_dates")
         annual_raw = data.get("annual_leave_dates", [])
         _require_list(annual_raw, f"助理 {name} annual_leave_dates")
+        raw_pin = data.get("pin", DEFAULT_ASSISTANT_PIN)
+        pin_val = DEFAULT_ASSISTANT_PIN if raw_pin in (None, "") else validate_pin(raw_pin, 4, f"助理 {name} pin")
         return cls(
             name=name,
             active=_opt_strict_bool(data, "active", True, f"助理 {name} active"),
@@ -1207,6 +1223,7 @@ class Assistant:
             ],
             pending_note=str(data.get("pending_note", "")),
             is_trainee=_opt_strict_bool(data, "is_trainee", False, f"助理 {name} is_trainee"),
+            pin=pin_val,
         )
 
 
@@ -1492,8 +1509,10 @@ class AppState:
     schema_version: int = SCHEMA_VERSION
     approved_overtime_exceptions: dict[str, dict[str, Any]] = field(default_factory=dict)
     weekly_no_off_overrides: dict[str, list[str]] = field(default_factory=dict)
+    leader_pin: str = DEFAULT_LEADER_PIN
 
     def __post_init__(self) -> None:
+        self.leader_pin = validate_pin(self.leader_pin, 6, "Leader 密碼 leader_pin")
         self.counting_rules = _normalize_counting_rules(self.counting_rules)
         self.confirmed_closed_dates = _dedupe_sorted_iso_dates(
             self.confirmed_closed_dates, "confirmed_closed_dates"
@@ -1714,6 +1733,7 @@ class AppState:
             "holidays_confirmed": bool(self.holidays_confirmed),
             "approved_overtime_exceptions": copy.deepcopy(self.approved_overtime_exceptions),
             "weekly_no_off_overrides": {k: list(v) for k, v in self.weekly_no_off_overrides.items() if v},
+            "leader_pin": self.leader_pin,
         }
 
     @classmethod
@@ -2083,6 +2103,11 @@ class AppState:
             schema_version=SCHEMA_VERSION,
             approved_overtime_exceptions=migrated_exc,
             weekly_no_off_overrides=weekly_no_off_overrides,
+            leader_pin=(
+                DEFAULT_LEADER_PIN
+                if data.get("leader_pin", DEFAULT_LEADER_PIN) in (None, "")
+                else validate_pin(data.get("leader_pin", DEFAULT_LEADER_PIN), 6, "leader_pin")
+            ),
         )
 
 
@@ -2374,7 +2399,7 @@ def compute_state_fingerprint(
             k: {
                 ak: av
                 for ak, av in state.assistants[k].to_dict().items()
-                if ak not in ("leave_locked", "is_demo_profile", "can_counter", "can_duty", "pending_note")
+                if ak not in ("leave_locked", "is_demo_profile", "can_counter", "can_duty", "pending_note", "pin")
             }
             for k in sorted(state.assistants)
         },
@@ -3510,6 +3535,101 @@ def apply_assistant_leave_template_to_cycle(
     return applied
 
 
+def _cycle_has_leave_or_locks(state: AppState, cycle_index: int) -> bool:
+    """Return True if `state` has any leaves, no-off overrides, or locks in `cycle_index`."""
+    c_idx = int(cycle_index)
+    if c_idx < 1:
+        return False
+    cs, ce = cycle_date_range(c_idx)
+    cs_iso, ce_iso = cs.isoformat(), ce.isoformat()
+    cyc_weeks = set(weeks_in_cycle(c_idx))
+    if any(
+        any(cs_iso <= d <= ce_iso for d in a.scheduled_off_dates)
+        or any(cs_iso <= d <= ce_iso for d in a.annual_leave_dates)
+        for a in state.assistants.values()
+    ):
+        return True
+    if any(c_idx in (cycs or []) for cycs in (state.assistant_cycle_locks or {}).values()):
+        return True
+    if any(wk in cyc_weeks for wks in (state.weekly_no_off_overrides or {}).values() for wk in (wks or [])):
+        return True
+    if any(bool((state.weekly_off_locks or {}).get(wk, False)) for wk in cyc_weeks):
+        return True
+    return False
+
+
+def copy_cycle_leave_and_locks(source: AppState, target: AppState, cycle_index: int) -> bool:
+    """Copy `cycle_index` leaves, no-off overrides, and cycle/week locks from `source` to `target`."""
+    c_idx = int(cycle_index)
+    if c_idx < 1:
+        return False
+    cs, ce = cycle_date_range(c_idx)
+    cs_iso, ce_iso = cs.isoformat(), ce.isoformat()
+    cyc_weeks = weeks_in_cycle(c_idx)
+    cyc_week_set = set(cyc_weeks)
+    changed = False
+
+    for a_name, src_asst in source.assistants.items():
+        dst_asst = target.assistants.get(a_name)
+        if dst_asst is None:
+            continue
+        for d in src_asst.scheduled_off_dates:
+            if cs_iso <= d <= ce_iso and d not in dst_asst.scheduled_off_dates:
+                set_assistant_scheduled_off(dst_asst, d, True)
+                changed = True
+        for d in src_asst.annual_leave_dates:
+            if cs_iso <= d <= ce_iso and d not in dst_asst.annual_leave_dates:
+                set_assistant_annual_leave(dst_asst, d, True)
+                changed = True
+        if c_idx in (source.assistant_cycle_locks.get(a_name) or []):
+            if not is_assistant_cycle_locked(target, a_name, c_idx):
+                set_assistant_cycle_locked(target, a_name, c_idx, True)
+                changed = True
+        for wk in (source.weekly_no_off_overrides.get(a_name) or []):
+            if wk in cyc_week_set and not is_assistant_week_no_off(target, a_name, wk):
+                set_assistant_week_no_off(target, a_name, wk, True)
+                changed = True
+
+    for wk in cyc_weeks:
+        if bool((source.weekly_off_locks or {}).get(wk, False)) and not is_week_locked(target, wk):
+            set_week_locked(target, wk, True)
+            changed = True
+
+    return changed
+
+
+def _cycle_has_clinics(state: AppState, cycle_index: int) -> bool:
+    """Return True if `state` holds any clinic entry (incl. cancelled) dated inside `cycle_index`."""
+    c_idx = int(cycle_index)
+    if c_idx < 1:
+        return False
+    cs, ce = cycle_date_range(c_idx)
+    cs_iso, ce_iso = cs.isoformat(), ce.isoformat()
+    return any(cs_iso <= c.date <= ce_iso for c in state.clinics)
+
+
+def copy_cycle_clinics(source: AppState, target: AppState, cycle_index: int) -> int:
+    """Copy `source` clinics dated inside `cycle_index` into `target` (skip ids already present).
+
+    Clinic fields, including `locked_assistants` and `cancelled`, are preserved verbatim; `source`
+    is never mutated. Returns the number of clinics copied.
+    """
+    c_idx = int(cycle_index)
+    if c_idx < 1:
+        return 0
+    cs, ce = cycle_date_range(c_idx)
+    cs_iso, ce_iso = cs.isoformat(), ce.isoformat()
+    existing = {c.id for c in target.clinics}
+    copied = 0
+    for clinic in source.clinics:
+        if not (cs_iso <= clinic.date <= ce_iso) or clinic.id in existing:
+            continue
+        target.clinics.append(ClinicSession.from_dict(copy.deepcopy(clinic.to_dict())))
+        existing.add(clinic.id)
+        copied += 1
+    return copied
+
+
 def create_month_state_from_template(
     source: AppState,
     year: int,
@@ -3518,6 +3638,7 @@ def create_month_state_from_template(
     source_cycle_index: Optional[int] = None,
     default_template: Optional[dict] = None,
     default_leave_template: Optional[dict] = None,
+    target_cycle_index: Optional[int] = None,
 ) -> AppState:
     """Create a fresh AppState for (year, month) inheriting doctor rules, roles, and active assistants."""
     doctor_rules = {k: DoctorRule.from_dict(v.to_dict()) for k, v in source.doctor_rules.items()}
@@ -3563,36 +3684,50 @@ def create_month_state_from_template(
         holiday_weekly_clinic_cap=min(HARD_HOLIDAY_WEEKLY_CLINIC_CAP, source.holiday_weekly_clinic_cap),
         holidays_confirmed=is_holiday_calendar_supported(year),
         schema_version=SCHEMA_VERSION,
+        leader_pin=source.leader_pin,
     )
 
+    target_cycles = list(
+        dict.fromkeys(
+            int(c)
+            for c in (default_cycle_index_for_state(new_state), target_cycle_index)
+            if c is not None and int(c) >= 1
+        )
+    )
     if copy_weekday_pattern:
         source_cycle = (
             source_cycle_index if source_cycle_index is not None else default_cycle_index_for_state(source)
         )
-        target_cycle = default_cycle_index_for_state(new_state)
-        if default_template and default_template.get("cycle_clinics") and target_cycle >= 1:
-            apply_doctor_schedule_template_to_cycle(
-                new_state,
-                default_template,
-                target_cycle,
-                replace_existing=True,
-            )
-        elif source_cycle >= 1 and target_cycle >= 1:
+        if default_template and default_template.get("cycle_clinics") and target_cycles:
+            for tc in target_cycles:
+                apply_doctor_schedule_template_to_cycle(
+                    new_state,
+                    default_template,
+                    tc,
+                    replace_existing=True,
+                )
+        elif source_cycle >= 1 and target_cycles:
             source_start, source_end = cycle_date_range(source_cycle)
-            target_start, _ = cycle_date_range(target_cycle)
-            offset = target_start - source_start
-            for clinic in source.active_clinics():
-                source_date = dt.date.fromisoformat(clinic.date)
-                if not source_start <= source_date <= source_end:
-                    continue
-                date_str = (source_date + offset).isoformat()
-                if not is_clinic_slot_allowed(date_str, clinic.period)[0]:
-                    continue
-                copied = ClinicSession.from_dict(clinic.to_dict())
-                copied.date = date_str
-                copied.id = f"{date_str}_{clinic.period}_{clinic.doctor_code}"
-                copied.locked_assistants = []
-                new_state.clinics.append(copied)
+            seen_ids: set[str] = {c.id for c in new_state.clinics}
+            for tc in target_cycles:
+                target_start, _ = cycle_date_range(tc)
+                offset = target_start - source_start
+                for clinic in source.active_clinics():
+                    source_date = dt.date.fromisoformat(clinic.date)
+                    if not source_start <= source_date <= source_end:
+                        continue
+                    date_str = (source_date + offset).isoformat()
+                    if not is_clinic_slot_allowed(date_str, clinic.period)[0]:
+                        continue
+                    cid = f"{date_str}_{clinic.period}_{clinic.doctor_code}"
+                    if cid in seen_ids:
+                        continue
+                    seen_ids.add(cid)
+                    copied = ClinicSession.from_dict(clinic.to_dict())
+                    copied.date = date_str
+                    copied.id = cid
+                    copied.locked_assistants = []
+                    new_state.clinics.append(copied)
         else:
             source_dates = {
                 d for wk in default_target_week_keys(source) for d in week_workdates_mon_sat(wk)
@@ -3639,9 +3774,17 @@ def create_month_state_from_template(
                                 )
                             )
 
-    if default_leave_template is not None:
-        leave_cycle = default_cycle_index_for_state(new_state)
-        if leave_cycle >= 1:
+    for leave_cycle in target_cycles:
+        if _cycle_has_leave_or_locks(source, leave_cycle):
+            copy_cycle_leave_and_locks(source, new_state, leave_cycle)
+            if default_leave_template is not None:
+                apply_assistant_leave_template_to_cycle(
+                    new_state,
+                    default_leave_template,
+                    leave_cycle,
+                    replace_existing=False,
+                )
+        elif default_leave_template is not None:
             apply_assistant_leave_template_to_cycle(
                 new_state,
                 default_leave_template,
@@ -4107,19 +4250,40 @@ def assistant_cycle_off_progress(
 ) -> tuple[int, int, list[str]]:
     """Return `(completed_weeks, total_weeks, missing_week_keys)` of 排休 for `assistant` in 4-week cycle."""
     cyc_weeks = weeks_in_cycle(int(cycle_index))
-    sched_set = set(assistant.scheduled_off_dates)
-    annual_set = set(assistant.annual_leave_dates)
-    missing: list[str] = []
-    for wk in cyc_weeks:
-        mon_sat = set(week_workdates_mon_sat(wk))
-        has_off = (
-            bool(mon_sat & sched_set)
-            or mon_sat.issubset(annual_set)
-            or is_assistant_week_no_off(state, assistant.name, wk)
-        )
-        if not has_off:
-            missing.append(wk)
+    missing = [wk for wk in cyc_weeks if assistant_week_off_status(state, assistant, wk) == "missing"]
     return (len(cyc_weeks) - len(missing), len(cyc_weeks), missing)
+
+
+def assistant_week_off_status(state: AppState, assistant: Assistant, week_key: Union[dt.date, str]) -> str:
+    """Return the weekly 排休 completion status for `assistant` in `week_key`.
+
+    One of: "scheduled" (has a Mon–Sat 排休), "full_annual" (whole Mon–Sat 特休),
+    "no_off" (特例不排休 override), or "missing". Anything but "missing" counts as complete.
+    """
+    wk = week_key_for_date(week_key)
+    mon_sat = set(week_workdates_mon_sat(wk))
+    if mon_sat & set(assistant.scheduled_off_dates):
+        return "scheduled"
+    if mon_sat.issubset(set(assistant.annual_leave_dates)):
+        return "full_annual"
+    if is_assistant_week_no_off(state, assistant.name, wk):
+        return "no_off"
+    return "missing"
+
+
+def verify_assistant_pin(state: AppState, assistant_name: str, entered_pin: str) -> bool:
+    """Return True iff `assistant_name` exists and `entered_pin` matches its 4-digit PIN."""
+    asst = state.assistants.get(assistant_name)
+    if asst is None or not isinstance(entered_pin, str):
+        return False
+    return entered_pin.strip() == asst.pin
+
+
+def verify_leader_pin(state: AppState, entered_pin: str) -> bool:
+    """Return True iff `entered_pin` matches `state.leader_pin` (6-digit PIN)."""
+    if not isinstance(entered_pin, str):
+        return False
+    return entered_pin.strip() == state.leader_pin
 
 
 def is_assistant_cycle_locked(
@@ -5026,3 +5190,267 @@ def import_adjacent_month_file(
         "imported_duty_slots": imported_duty_count,
         "archived_counter_records": len(adj.legacy_counter_records),
     }
+
+
+ROSTER_AUTHORITY_FILENAME = "portal_authority.json"
+
+
+def roster_authority_path(state_dir: Union[str, Path]) -> Path:
+    """Return path to the authoritative shared roster & credentials record."""
+    return Path(state_dir) / ROSTER_AUTHORITY_FILENAME
+
+
+def load_roster_authority(state_dir: Union[str, Path]) -> Optional[dict[str, Any]]:
+    """Load authoritative roster & credentials JSON if present, else None."""
+    p = roster_authority_path(state_dir)
+    if not p.exists():
+        return None
+    with p.open("r", encoding="utf-8") as f:
+        raw = json.load(f)
+    if not isinstance(raw, dict):
+        raise ValueError("portal_authority.json 格式錯誤：根節點必須為物件")
+    leader_pin = validate_pin(raw.get("leader_pin", DEFAULT_LEADER_PIN), 6, "leader_pin")
+    raw_assts = raw.get("assistants", {})
+    if not isinstance(raw_assts, dict):
+        raise ValueError("portal_authority.json 格式錯誤：assistants 必須為物件")
+    assistants: dict[str, Assistant] = {}
+    for name, a_data in raw_assts.items():
+        if not isinstance(a_data, dict):
+            raise ValueError(f"portal_authority.json 格式錯誤：assistants[{name!r}] 必須為物件")
+        merged = dict(a_data)
+        merged["name"] = str(name)
+        merged.setdefault("scheduled_off_dates", [])
+        merged.setdefault("annual_leave_dates", [])
+        merged.setdefault("leave_locked", False)
+        a_obj = Assistant.from_dict(merged)
+        a_obj.scheduled_off_dates = []
+        a_obj.annual_leave_dates = []
+        a_obj.leave_locked = False
+        assistants[a_obj.name] = a_obj
+    return {
+        "revision": int(raw.get("revision", 1) or 1),
+        "leader_pin": leader_pin,
+        "assistants": assistants,
+    }
+
+
+def _write_roster_authority_payload(
+    p: Path,
+    *,
+    prev_rev: int,
+    leader_pin: str,
+    assistants_map: dict[str, Assistant],
+) -> Path:
+    norm_leader_pin = validate_pin(leader_pin, 6, "leader_pin")
+    assts_payload: dict[str, dict[str, Any]] = {}
+    for name, asst in sorted(assistants_map.items()):
+        d = asst.to_dict()
+        d["pin"] = validate_pin(asst.pin, 4, f"assistants[{name}].pin")
+        d["scheduled_off_dates"] = []
+        d["annual_leave_dates"] = []
+        d["leave_locked"] = False
+        assts_payload[name] = d
+    payload = {
+        "schema_version": 1,
+        "revision": prev_rev + 1,
+        "leader_pin": norm_leader_pin,
+        "assistants": assts_payload,
+    }
+    tmp_path = p.with_suffix(p.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    tmp_path.replace(p)
+    return p
+
+
+def _read_roster_authority_revision(p: Path) -> int:
+    if not p.exists():
+        return 0
+    try:
+        with p.open("r", encoding="utf-8") as f:
+            old_raw = json.load(f)
+        if isinstance(old_raw, dict):
+            return int(old_raw.get("revision", 0) or 0)
+    except Exception:
+        pass
+    return 0
+
+
+def save_roster_authority(state_dir: Union[str, Path], state: AppState) -> Path:
+    """Persist authoritative roster & credentials record atomically."""
+    p = roster_authority_path(state_dir)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    prev_rev = _read_roster_authority_revision(p)
+    return _write_roster_authority_payload(
+        p,
+        prev_rev=prev_rev,
+        leader_pin=state.leader_pin,
+        assistants_map=state.assistants,
+    )
+
+
+def patch_roster_authority(
+    state_dir: Union[str, Path],
+    fallback_state: AppState,
+    *,
+    leader_pin: Optional[str] = None,
+    updated_assistants: Optional[dict[str, Assistant]] = None,
+    updated_assistant_fields: Optional[dict[str, dict[str, Any]]] = None,
+) -> Path:
+    """Patch only changed credentials/assistants in portal_authority.json without overwriting newer entries."""
+    p = roster_authority_path(state_dir)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    existing = load_roster_authority(state_dir)
+    if existing is not None:
+        prev_rev = int(existing["revision"])
+        base_leader_pin = str(existing["leader_pin"])
+        base_assistants = copy.deepcopy(existing["assistants"])
+    else:
+        prev_rev = _read_roster_authority_revision(p)
+        base_leader_pin = str(fallback_state.leader_pin)
+        base_assistants = copy.deepcopy(fallback_state.assistants)
+
+    if leader_pin is not None:
+        base_leader_pin = validate_pin(leader_pin, 6, "leader_pin")
+    if updated_assistants is not None:
+        for name, asst in updated_assistants.items():
+            cloned = copy.deepcopy(asst)
+            cloned.pin = validate_pin(cloned.pin, 4, f"assistants[{name}].pin")
+            cloned.scheduled_off_dates = []
+            cloned.annual_leave_dates = []
+            cloned.leave_locked = False
+            base_assistants[name] = cloned
+    if updated_assistant_fields is not None:
+        for name, fields in updated_assistant_fields.items():
+            target = base_assistants.get(name)
+            if target is None:
+                fallback_a = fallback_state.assistants.get(name)
+                if fallback_a is None:
+                    continue
+                target = copy.deepcopy(fallback_a)
+                target.scheduled_off_dates = []
+                target.annual_leave_dates = []
+                target.leave_locked = False
+                base_assistants[name] = target
+            for k, v in fields.items():
+                if hasattr(target, k) and k not in ("scheduled_off_dates", "annual_leave_dates", "leave_locked"):
+                    setattr(target, k, copy.deepcopy(v))
+            target.pin = validate_pin(target.pin, 4, f"assistants[{name}].pin")
+
+    return _write_roster_authority_payload(
+        p,
+        prev_rev=prev_rev,
+        leader_pin=base_leader_pin,
+        assistants_map=base_assistants,
+    )
+
+
+def reconcile_team_locks_on_eligibility_expansion(
+    target_state: AppState,
+    prev_eligible: set[str],
+) -> bool:
+    """When scheduling eligibility expands, preserve prior members' individual locks and clear team locks."""
+    new_eligible = {
+        a.name for a in target_state.active_assistants() if not getattr(a, "is_trainee", False)
+    }
+    if not (new_eligible - prev_eligible):
+        return False
+    changed = False
+    locked_cycles = sorted(
+        {
+            cycle_index_for_date(wk)
+            for wk, is_lk in (target_state.weekly_off_locks or {}).items()
+            if is_lk
+        }
+    )
+    for c_idx in locked_cycles:
+        cyc_weeks = weeks_in_cycle(c_idx)
+        if cyc_weeks and all(is_week_locked(target_state, wk) for wk in cyc_weeks):
+            for prev_name in prev_eligible:
+                cur = set(target_state.assistant_cycle_locks.get(prev_name) or [])
+                cur.add(c_idx)
+                target_state.assistant_cycle_locks[prev_name] = sorted(c for c in cur if c >= 1)
+                if prev_name in target_state.assistants:
+                    target_state.assistants[prev_name].leave_locked = True
+            for wk in cyc_weeks:
+                set_week_locked(target_state, wk, False)
+            changed = True
+    return changed
+
+
+def apply_roster_and_credentials_to_state(
+    target_state: AppState,
+    *,
+    leader_pin: str,
+    src_assistants: dict[str, Assistant],
+) -> bool:
+    """Sync roster & PINs onto non-finalized `target_state` safely, preserving leave history and expanding team locks."""
+    if target_state.finalized:
+        return False
+
+    changed = False
+    norm_leader_pin = validate_pin(leader_pin, 6, "leader_pin")
+    if target_state.leader_pin != norm_leader_pin:
+        target_state.leader_pin = norm_leader_pin
+        changed = True
+
+    prev_eligible = {
+        a.name for a in target_state.active_assistants() if not getattr(a, "is_trainee", False)
+    }
+
+    for name, src_asst in src_assistants.items():
+        if name not in target_state.assistants:
+            cloned = copy.deepcopy(src_asst)
+            cloned.scheduled_off_dates = []
+            cloned.annual_leave_dates = []
+            cloned.leave_locked = False
+            target_state.assistants[name] = cloned
+            changed = True
+        else:
+            dst_asst = target_state.assistants[name]
+            shared_fields = (
+                "active",
+                "archived",
+                "is_trainee",
+                "pin",
+                "qualified_doctors",
+                "is_independent",
+                "can_counter",
+                "can_duty",
+                "can_morning",
+                "can_afternoon",
+                "can_evening",
+                "weekly_target_clinics",
+                "daily_max_hours",
+                "weekly_max_hours",
+                "is_demo_profile",
+                "pending_note",
+                "preferred_doctors",
+                "preferred_pairings",
+            )
+            for fld in shared_fields:
+                src_val = getattr(src_asst, fld)
+                if getattr(dst_asst, fld) != src_val:
+                    setattr(dst_asst, fld, copy.deepcopy(src_val))
+                    changed = True
+
+    # Archive assistants omitted from authoritative roster while preserving leave history
+    for name, dst_asst in target_state.assistants.items():
+        if name not in src_assistants:
+            if dst_asst.active or not dst_asst.archived:
+                dst_asst.active = False
+                dst_asst.archived = True
+                changed = True
+
+    # Reconcile orphaned assistant_cycle_locks entries not belonging to any assistant record
+    for lock_name in list((target_state.assistant_cycle_locks or {}).keys()):
+        if lock_name not in target_state.assistants:
+            del target_state.assistant_cycle_locks[lock_name]
+            changed = True
+
+    # If scheduling eligibility expanded, preserve individual locks for previously-eligible
+    # assistants and clear team-wide weekly_off_locks so newly eligible assistants are not locked.
+    if reconcile_team_locks_on_eligibility_expansion(target_state, prev_eligible):
+        changed = True
+
+    return changed
