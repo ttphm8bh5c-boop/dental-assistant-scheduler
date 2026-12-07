@@ -382,6 +382,7 @@ def build_weekly_sheet_data(
                         "has_gap": g is not None,
                         "gap_text": _format_concise_gap_text(g) if g is not None else "",
                         "gap_summary": g.summary if g is not None else "",
+                        "ik_shared": bool(getattr(c, "ik_shared", False)),
                     }
 
             # 值日生保留紙本空白手寫欄（專供無法跟診之非跟診人員手寫，不填入任何跟診助理或舊版鎖班）
@@ -517,6 +518,8 @@ def _render_doctor_cell_html(
         return '<td class="doc-cell closed-cell"><div class="slash">/</div></td>'
 
     parts: list[str] = []
+    if doc_info.get("ik_shared"):
+        parts.append('<div class="ik-tag"><span style="color:#6B21A8;font-weight:700;">Dr.I</span>/<span style="color:#166534;font-weight:700;">Dr.K</span> 共用</div>')
     if show_time_hints and doc_info["time_hint"]:
         parts.append(f'<div class="time-hint">{html.escape(doc_info["time_hint"])}</div>')
 
@@ -537,7 +540,8 @@ def _render_doctor_cell_html(
     if doc_info["has_gap"]:
         parts.append(f'<div class="gap-tag">{html.escape(doc_info["gap_text"])}</div>')
 
-    return f'<td class="doc-cell open-cell">{"".join(parts)}</td>'
+    cell_cls = "doc-cell open-cell ik-shared-cell" if doc_info.get("ik_shared") else "doc-cell open-cell"
+    return f'<td class="{cell_cls}">{"".join(parts)}</td>'
 
 
 def _render_period_block_html(
@@ -849,6 +853,14 @@ def generate_printable_html(
     background: #FEFCE8;
     vertical-align: middle !important;
   }}
+  .ik-shared-cell {{
+    background: linear-gradient(to bottom, #F3E8FF 0%, #F3E8FF 48%, #DCFCE7 52%, #DCFCE7 100%);
+  }}
+  .ik-tag {{
+    font-size: 7.8px;
+    font-weight: 700;
+    margin-bottom: 1px;
+  }}
   .unprovided-tag {{
     font-size: 8.5px;
     font-weight: 700;
@@ -1058,6 +1070,18 @@ def _qt_doctor_cell_html(
         )
     if not lines:
         lines.append("&nbsp;")
+    if doc_info.get("ik_shared"):
+        return (
+            f'<td align="center" valign="top" bgcolor="#DCFCE7" height="{cell_height_px}" '
+            f'style="{border_css} padding:0;">'
+            f'<table width="100%" cellspacing="0" cellpadding="2" style="border-collapse:collapse;">'
+            f'<tr><td align="center" bgcolor="#F3E8FF" '
+            f'style="color:#6B21A8; font-size:7.2pt; font-weight:bold; border-bottom:1px solid #D8B4FE; padding:2px;">'
+            f'Dr.I／Dr.K 共用</td></tr>'
+            f'<tr><td align="center" valign="top" bgcolor="#DCFCE7" style="padding:3px 2px;">'
+            f'{"".join(lines)}</td></tr>'
+            f'</table></td>'
+        )
     return (
         f'<td align="center" valign="top" bgcolor="#FFFFFF" height="{cell_height_px}" '
         f'style="{border_css} padding:3px 2px;">{"".join(lines)}</td>'

@@ -88,31 +88,31 @@ def ui_font_family() -> str:
 
 
 COLORS = {
-    "bg": "#F4F6FA",
+    "bg": "#F5F5F7",
     "surface": "#FFFFFF",
-    "surface_alt": "#F8FAFC",
-    "border": "#CBD5E1",
-    "grid_line": "#94A3B8",
-    "text": "#0F172A",
-    "text_muted": "#475569",
-    "text_subtle": "#64748B",
-    "primary": "#2563EB",
-    "primary_hover": "#1D4ED8",
-    "primary_soft": "#DBEAFE",
-    "success": "#059669",
-    "success_hover": "#047857",
-    "success_soft": "#D1FAE5",
+    "surface_alt": "#F9F9FB",
+    "border": "#E5E5EA",
+    "grid_line": "#D2D2D7",
+    "text": "#1D1D1F",
+    "text_muted": "#6E6E73",
+    "text_subtle": "#86868B",
+    "primary": "#007AFF",
+    "primary_hover": "#0062CC",
+    "primary_soft": "#EBF5FF",
+    "success": "#16A34A",
+    "success_hover": "#15803D",
+    "success_soft": "#ECFDF5",
     "warning": "#D97706",
-    "warning_soft": "#FEF3C7",
-    "warning_border": "#F59E0B",
+    "warning_soft": "#FFF7ED",
+    "warning_border": "#FDBA74",
     "danger": "#DC2626",
     "danger_hover": "#B91C1C",
-    "danger_soft": "#FEE2E2",
+    "danger_soft": "#FFF1F2",
     "purple": "#7C3AED",
     "purple_soft": "#EDE9FE",
-    "header_bg": "#0F172A",
-    "header_fg": "#F8FAFC",
-    "today_bg": "#EFF6FF",
+    "header_bg": "#FFFFFF",
+    "header_fg": "#1D1D1F",
+    "today_bg": "#EBF5FF",
     "locked_bg": "#FFF7ED",
     "locked_border": "#FB923C",
 }
@@ -325,18 +325,16 @@ def show_finalized_locked_info(
 
 
 def build_app_stylesheet(scale: float = 1.0) -> str:
-    """Return lightweight, crisp, zero-blur Qt stylesheet scaled gracefully by `scale`."""
+    """Return lightweight, crisp, Apple-inspired minimalist Qt stylesheet scaled gracefully by `scale`."""
     font = ui_font_family()
     pt_body = max(8, round(9.5 * scale))
     pt_small = max(7, round(8.5 * scale))
-    pt_title = max(11, round(13.0 * min(scale, 1.12)))
+    pt_title = max(11, round(12.5 * min(scale, 1.12)))
     pt_section = max(9, round(10.5 * scale))
     pt_tab_unsel = max(8, round(9.5 * min(scale, 1.10)))
-    pt_tab_sel = max(11, round(12.5 * min(scale, 1.12)))
-    tab_pad_v_unsel = max(4, round(5 * scale))
-    tab_pad_h_unsel = max(9, round(11 * min(scale, 1.05)))
-    tab_pad_v_sel = max(9, round(10 * scale))
-    tab_pad_h_sel = max(15, round(18 * min(scale, 1.08)))
+    pt_tab_sel = max(11, round(11.5 * min(scale, 1.12)))
+    tab_pad_v = max(4, round(6 * scale))
+    tab_pad_h = max(10, round(14 * min(scale, 1.08)))
 
     return f"""
     QWidget {{
@@ -349,6 +347,7 @@ def build_app_stylesheet(scale: float = 1.0) -> str:
     }}
     QFrame#HeaderBar {{
         background-color: {COLORS["header_bg"]};
+        border-bottom: 1px solid {COLORS["border"]};
     }}
     QLabel#HeaderTitle {{
         color: {COLORS["header_fg"]};
@@ -362,12 +361,12 @@ def build_app_stylesheet(scale: float = 1.0) -> str:
     QFrame#Card {{
         background-color: {COLORS["surface"]};
         border: 1px solid {COLORS["border"]};
-        border-radius: 4px;
+        border-radius: 10px;
     }}
     QFrame#SubCard {{
         background-color: {COLORS["surface_alt"]};
         border: 1px solid {COLORS["border"]};
-        border-radius: 4px;
+        border-radius: 8px;
     }}
     QLabel#SectionTitle {{
         font-size: {pt_section}pt;
@@ -379,51 +378,45 @@ def build_app_stylesheet(scale: float = 1.0) -> str:
         color: {COLORS["text_muted"]};
     }}
     QTabWidget::pane {{
-        border: 1px solid {COLORS["grid_line"]};
+        border: none;
+        border-top: 1px solid {COLORS["border"]};
         background-color: {COLORS["bg"]};
-        top: -1px;
     }}
     QTabBar::tab {{
-        background-color: #E2E8F0;
-        color: #475569;
-        border: 1px solid #94A3B8;
-        border-bottom: none;
-        border-top-left-radius: 6px;
-        border-top-right-radius: 6px;
-        padding: {tab_pad_v_unsel}px {tab_pad_h_unsel}px;
-        margin-top: 10px;
-        margin-right: 4px;
+        background-color: transparent;
+        color: {COLORS["text_muted"]};
+        border: 1px solid transparent;
+        border-radius: 8px;
+        padding: {tab_pad_v}px {tab_pad_h}px;
+        margin: 4px 4px 4px 0px;
         font-size: {pt_tab_unsel}pt;
         font-weight: 600;
     }}
     QTabBar::tab:selected {{
-        background-color: #FFFFFF;
+        background-color: {COLORS["surface"]};
         color: {COLORS["primary"]};
-        border: 2px solid {COLORS["primary"]};
-        border-top: 4px solid {COLORS["primary"]};
-        border-bottom: 2px solid #FFFFFF;
-        border-top-left-radius: 8px;
-        border-top-right-radius: 8px;
-        padding: {tab_pad_v_sel}px {tab_pad_h_sel}px;
-        margin-top: 0px;
+        border: 1px solid {COLORS["grid_line"]};
+        border-radius: 8px;
+        padding: {tab_pad_v}px {tab_pad_h}px;
+        margin: 4px 4px 4px 0px;
         font-size: {pt_tab_sel}pt;
-        font-weight: 800;
+        font-weight: 700;
     }}
     QTabBar::tab:hover:!selected {{
-        background-color: #CBD5E1;
-        color: #0F172A;
+        background-color: #E8E8ED;
+        color: {COLORS["text"]};
     }}
     QPushButton {{
         background-color: {COLORS["surface"]};
         color: {COLORS["text"]};
-        border: 1px solid {COLORS["border"]};
-        border-radius: 4px;
-        padding: 4px 10px;
+        border: 1px solid {COLORS["grid_line"]};
+        border-radius: 8px;
+        padding: 5px 12px;
         font-weight: 600;
     }}
     QPushButton:hover {{
-        background-color: #EEF2FF;
-        border-color: {COLORS["primary"]};
+        background-color: #E8E8ED;
+        border-color: {COLORS["grid_line"]};
     }}
     QPushButton#PrimaryBtn {{
         background-color: {COLORS["primary"]};
@@ -433,6 +426,7 @@ def build_app_stylesheet(scale: float = 1.0) -> str:
     }}
     QPushButton#PrimaryBtn:hover {{
         background-color: {COLORS["primary_hover"]};
+        border-color: {COLORS["primary_hover"]};
     }}
     QPushButton#SuccessBtn {{
         background-color: {COLORS["success"]};
@@ -442,6 +436,7 @@ def build_app_stylesheet(scale: float = 1.0) -> str:
     }}
     QPushButton#SuccessBtn:hover {{
         background-color: {COLORS["success_hover"]};
+        border-color: {COLORS["success_hover"]};
     }}
     QPushButton#DangerBtn {{
         background-color: {COLORS["danger"]};
@@ -451,42 +446,44 @@ def build_app_stylesheet(scale: float = 1.0) -> str:
     }}
     QPushButton#DangerBtn:hover {{
         background-color: {COLORS["danger_hover"]};
+        border-color: {COLORS["danger_hover"]};
     }}
     QPushButton#DarkBtn {{
-        background-color: #334155;
+        background-color: #3A3A3C;
         color: #FFFFFF;
-        border: 1px solid #475569;
+        border: 1px solid #3A3A3C;
         font-weight: 700;
     }}
     QPushButton#DarkBtn:hover {{
-        background-color: #475569;
+        background-color: #48484A;
+        border-color: #48484A;
     }}
     QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox {{
         background-color: {COLORS["surface"]};
-        border: 1px solid {COLORS["border"]};
-        border-radius: 4px;
-        padding: 3px 6px;
+        border: 1px solid {COLORS["grid_line"]};
+        border-radius: 8px;
+        padding: 3px 8px;
     }}
     QTableWidget {{
         background-color: {COLORS["surface"]};
-        gridline-color: {COLORS["border"]};
+        gridline-color: #F2F2F7;
         border: 1px solid {COLORS["border"]};
+        border-radius: 8px;
         selection-background-color: {COLORS["primary_soft"]};
         selection-color: {COLORS["text"]};
     }}
     QHeaderView::section {{
-        background-color: #EEF2F6;
-        color: {COLORS["text"]};
+        background-color: {COLORS["surface_alt"]};
+        color: {COLORS["text_muted"]};
         font-weight: 700;
         border: none;
-        border-right: 1px solid {COLORS["border"]};
         border-bottom: 1px solid {COLORS["border"]};
-        padding: 4px 6px;
+        padding: 5px 8px;
     }}
     QGroupBox {{
         background-color: {COLORS["surface"]};
         border: 1px solid {COLORS["border"]};
-        border-radius: 4px;
+        border-radius: 10px;
         margin-top: 10px;
         padding-top: 8px;
         font-weight: 700;

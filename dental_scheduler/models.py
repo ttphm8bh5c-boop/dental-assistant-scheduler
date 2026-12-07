@@ -165,7 +165,7 @@ HOLIDAY_WEEKLY_CLINIC_CAP = HARD_HOLIDAY_WEEKLY_CLINIC_CAP
 SUPPORTED_HOLIDAY_YEARS = frozenset({2026, 2027})
 DEFAULT_NO_EVENING_ASSISTANTS = frozenset({"Ruby", "Lily"})
 DEFAULT_ASSISTANT_PIN = "0000"
-DEFAULT_LEADER_PIN = "000000"
+DEFAULT_LEADER_PIN = "00000000"
 
 
 def validate_pin(raw: Any, expected_len: int, field_name: str = "密碼") -> str:
@@ -176,10 +176,21 @@ def validate_pin(raw: Any, expected_len: int, field_name: str = "密碼") -> str
     if len(s) != expected_len or not s.isascii() or not s.isdigit():
         raise ValueError(f"{field_name} 必須為 {expected_len} 位數字（例如 {'0' * expected_len}）。")
     return s
+
+
+def _migrate_loaded_leader_pin(raw: Any) -> str:
+    """Migrate legacy 6-digit leader_pin values from disk to 8-digit Boss PINs."""
+    if raw in (None, "", "000000"):
+        return DEFAULT_LEADER_PIN
+    if isinstance(raw, str):
+        s = raw.strip()
+        if len(s) == 6 and s.isascii() and s.isdigit():
+            return s + "00"
+    return validate_pin(raw, 8, "老闆密碼 leader_pin")
 DEFAULT_PENDING_ROSTER_NOTES: dict[str, str] = {
-    "Lily": "待確認備註：週六不上班（預設不排晚診，週目標 10 診；手寫名冊判讀，待 Maggie 確認後轉成可用時段）",
-    "Ruby": "待確認備註：可能只上早、午班，週六能否上會提前告知（預設不排晚診，週目標 10 診；待 Maggie 確認）",
-    "Linda": "待確認備註：值日生／見習（預設不加入自動排班；不計入跟診正式人力，僅供見習／值日生）",
+    "Lily": "週六不上班（預設不排晚診，週上限 10 診）",
+    "Ruby": "只上早、午班（預設不排晚診，週上限 10 診）",
+    "Linda": "值日生／見習（暫不進入自動排班，之後再啟用）",
 }
 
 # Clinic scheduling holiday credit basis (診所排班折抵口徑):
@@ -825,9 +836,9 @@ def default_counting_rules() -> dict[str, Any]:
         "duty_counts_as_clinic_confirmed": True,
         "require_min_one_clinic_on_available_day": True,
         "require_min_one_clinic_on_available_day_confirmed": True,
-        "holiday_open_policy_confirmed": False,
-        "whole_week_leave_policy_confirmed": False,
-        "allow_surplus_11_proviso": False,
+        "holiday_open_policy_confirmed": True,
+        "whole_week_leave_policy_confirmed": True,
+        "allow_surplus_11_proviso": True,
     }
 
 
@@ -985,6 +996,7 @@ class ClinicSession:
     custom_rule: bool = False
     note: str = ""
     locked_assistants: list[str] = field(default_factory=list)
+    ik_shared: bool = False
 
     @property
     def duration_min(self) -> int:
@@ -1015,6 +1027,7 @@ class ClinicSession:
         is_high_load = _opt_strict_bool(data, "is_high_load", False, f"門診 {cid} is_high_load")
         cancelled = _opt_strict_bool(data, "cancelled", False, f"門診 {cid} cancelled")
         custom_rule = _opt_strict_bool(data, "custom_rule", False, f"門診 {cid} custom_rule")
+        ik_shared = _opt_strict_bool(data, "ik_shared", False, f"門診 {cid} ik_shared")
         if not cancelled:
             validate_clinic_slot(date_str, period)
         return cls(
@@ -1042,6 +1055,7 @@ class ClinicSession:
             locked_assistants=_dedupe_preserve_order(
                 str(x).strip() for x in data.get("locked_assistants", []) if str(x).strip()
             ),
+            ik_shared=ik_shared,
         )
 
 
@@ -1512,7 +1526,7 @@ class AppState:
     leader_pin: str = DEFAULT_LEADER_PIN
 
     def __post_init__(self) -> None:
-        self.leader_pin = validate_pin(self.leader_pin, 6, "Leader 密碼 leader_pin")
+        self.leader_pin = validate_pin(self.leader_pin, 8, "老闆密碼 leader_pin")
         self.counting_rules = _normalize_counting_rules(self.counting_rules)
         self.confirmed_closed_dates = _dedupe_sorted_iso_dates(
             self.confirmed_closed_dates, "confirmed_closed_dates"
@@ -2103,11 +2117,7 @@ class AppState:
             schema_version=SCHEMA_VERSION,
             approved_overtime_exceptions=migrated_exc,
             weekly_no_off_overrides=weekly_no_off_overrides,
-            leader_pin=(
-                DEFAULT_LEADER_PIN
-                if data.get("leader_pin", DEFAULT_LEADER_PIN) in (None, "")
-                else validate_pin(data.get("leader_pin", DEFAULT_LEADER_PIN), 6, "leader_pin")
-            ),
+            leader_pin=_migrate_loaded_leader_pin(data.get("leader_pin", DEFAULT_LEADER_PIN)),
         )
 
 
@@ -2377,7 +2387,7 @@ def compute_state_fingerprint(
             k: state.doctor_rules[k].to_dict() for k in sorted(state.doctor_rules)
         },
         "clinics": [
-            c.to_dict()
+            {ck: cv for ck, cv in c.to_dict().items() if ck != "ik_shared"}
             for c in sorted(state.clinics, key=lambda x: x.id)
         ],
         "role_rules": {
@@ -2437,6 +2447,7 @@ def compute_state_fingerprint(
         "weekly_no_off_overrides": {
             k: sorted(v) for k, v in sorted(state.weekly_no_off_overrides.items()) if v
         },
+        "scheduling_rule_revision": "v1.3_cumulative_holiday",
     }
     prefix = ""
     if target_week_keys is not None:
@@ -2647,15 +2658,35 @@ def compute_external_fingerprint(
         state, adjacent_states, target_week_keys=target_week_keys
     )
     hol_rw = state.holiday_real_weeks(adjacent_states=adjacent_states)
+    weeks = (
+        {week_key_for_date(wk) for wk in target_week_keys}
+        if target_week_keys is not None else set(default_target_week_keys(state))
+    )
     if not legacy_holidays:
-        weeks = (
-            {week_key_for_date(wk) for wk in target_week_keys}
-            if target_week_keys is not None else set(default_target_week_keys(state))
-        )
         hol_rw = {ws: items for ws, items in hol_rw.items() if week_key_for_date(ws) in weeks}
     prior_cycle_deficits = collect_prior_cycle_deficits(
         state, adjacent_states, target_week_keys=target_week_keys
     )
+    adj_sched_offs: dict[str, set[str]] = {}
+    local_sched_by_asst: dict[str, set[str]] = {
+        an: set(a_obj.scheduled_off_dates) for an, a_obj in state.assistants.items()
+    }
+    adj_extra_by_asst_wk: dict[tuple[str, str], set[str]] = {}
+    for adj in (adjacent_states or []):
+        if (adj.year, adj.month) == (state.year, state.month):
+            continue
+        for adj_name, adj_asst in adj.assistants.items():
+            local_set = local_sched_by_asst.get(adj_name, set())
+            for d_str in adj_asst.scheduled_off_dates:
+                wk_s = week_key_for_date(d_str)
+                if wk_s in weeks and d_str not in local_set:
+                    adj_extra_by_asst_wk.setdefault((adj_name, wk_s), set()).add(d_str)
+    for (adj_name, wk_s), extra_dates in adj_extra_by_asst_wk.items():
+        local_wk_cnt = sum(
+            1 for d_s in local_sched_by_asst.get(adj_name, set()) if week_key_for_date(d_s) == wk_s
+        )
+        if local_wk_cnt + len(extra_dates) >= 2:
+            adj_sched_offs.setdefault(adj_name, set()).update(extra_dates)
 
     payload = {
         "loads": {f"{n}|{ws}": [cnt, mins] for (n, ws), (cnt, mins) in sorted(loads.items())},
@@ -2683,6 +2714,9 @@ def compute_external_fingerprint(
         "holiday_real_weeks": {ws: items for ws, items in sorted(hol_rw.items())},
         "prior_cycle_deficits": {
             f"{n}|{c}": d for (n, c), d in sorted(prior_cycle_deficits.items())
+        },
+        "adjacent_scheduled_offs": {
+            n: sorted(ds) for n, ds in sorted(adj_sched_offs.items()) if ds
         },
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -2874,6 +2908,16 @@ def add_clinic_session(
     """Add a new ClinicSession (e.g. K Monday add-on or 1/31 clinic) using DoctorRule defaults."""
     validate_clinic_slot(date, period)
     doc = normalize_doctor_code(doctor_code)
+    if doc == "I" and period == "PM":
+        for existing in state.clinics:
+            if (
+                (not existing.cancelled)
+                and existing.date == date
+                and existing.period == "PM"
+                and existing.doctor_code == "K"
+                and bool(getattr(existing, "ik_shared", False))
+            ):
+                existing.ik_shared = False
     rule = state.doctor_rules.get(doc)
     if rule:
         def_s, def_e = rule.get_period_times(date, period)
@@ -2940,6 +2984,25 @@ def set_clinic_cancelled(
         raise ValueError("本月班表已定案鎖死，無法停診／復原。")
     if not cancelled:
         validate_clinic_slot(clinic.date, clinic.period)
+        if clinic.doctor_code == "I" and clinic.period == "PM":
+            for existing in state.clinics:
+                if (
+                    (not existing.cancelled)
+                    and existing.date == clinic.date
+                    and existing.period == "PM"
+                    and existing.doctor_code == "K"
+                    and bool(getattr(existing, "ik_shared", False))
+                ):
+                    existing.ik_shared = False
+        elif clinic.doctor_code == "K" and clinic.period == "PM" and bool(getattr(clinic, "ik_shared", False)):
+            if any(
+                (not existing.cancelled)
+                and existing.date == clinic.date
+                and existing.period == "PM"
+                and existing.doctor_code == "I"
+                for existing in state.clinics
+            ):
+                clinic.ik_shared = False
         clinic.cancelled = False
         confirm_date_closed(state, clinic.date, False)
     else:
@@ -3200,6 +3263,7 @@ def extract_doctor_schedule_template(
             "extra_support": int(c.extra_support),
             "is_high_load": bool(c.is_high_load),
             "custom_rule": bool(c.custom_rule),
+            "ik_shared": bool(getattr(c, "ik_shared", False)),
             "note": str(c.note or ""),
         }
         sort_key = (day_offset, period_rank.get(c.period, 9), doc_rank.get(doc_code, 99), doc_code)
@@ -3276,6 +3340,27 @@ def apply_doctor_schedule_template_to_cycle(
 
     if not replace_existing and any(_in_target(c) for c in state.clinics):
         return 0
+
+    raw_cycle_items = [item for item in template.get("cycle_clinics", []) if isinstance(item, dict)]
+    has_valid_item = False
+    ik_shared_pm_offsets: set[int] = set()
+    for item in raw_cycle_items:
+        try:
+            off_val = int(item["day_offset"])
+        except Exception:
+            continue
+        if not (0 <= off_val <= 27):
+            continue
+        p_val = str(item.get("period") or "").strip().upper()
+        d_val = normalize_doctor_code(str(item.get("doctor_code") or ""))
+        if p_val in PERIODS and d_val:
+            has_valid_item = True
+            if d_val == "K" and p_val == "PM" and bool(item.get("ik_shared", False)):
+                ik_shared_pm_offsets.add(off_val)
+
+    if not has_valid_item:
+        return 0
+
     if replace_existing:
         state.clinics = [c for c in state.clinics if not _in_target(c)]
 
@@ -3283,7 +3368,7 @@ def apply_doctor_schedule_template_to_cycle(
         (c.date, c.period, normalize_doctor_code(c.doctor_code)) for c in state.clinics
     }
     added_count = 0
-    for item in template.get("cycle_clinics", []):
+    for item in raw_cycle_items:
         if not isinstance(item, dict):
             continue
         try:
@@ -3297,6 +3382,8 @@ def apply_doctor_schedule_template_to_cycle(
             continue
         doc_code = normalize_doctor_code(str(item.get("doctor_code") or ""))
         if not doc_code:
+            continue
+        if doc_code == "I" and period == "PM" and day_offset in ik_shared_pm_offsets:
             continue
         date_str = (target_start + dt.timedelta(days=day_offset)).isoformat()
         if not is_clinic_slot_allowed(date_str, period)[0]:
@@ -3346,6 +3433,7 @@ def apply_doctor_schedule_template_to_cycle(
                 custom_rule=is_custom,
                 note=str(item.get("note", "") or ""),
                 locked_assistants=[],
+                ik_shared=bool(item.get("ik_shared", False)),
             )
         )
         added_keys.add(key)
@@ -3800,12 +3888,21 @@ def set_doctor_day_shifts(
     doctor_code: str,
     date_str: str,
     periods: set[str],
+    *,
+    pm_ik_shared: Optional[bool] = None,
 ) -> None:
     """Set exact active periods ('AM','PM','EVE') for (doctor_code, date_str); empty set = doctor leave."""
     doc = normalize_doctor_code(doctor_code)
     target_periods = {p for p in periods if p in PERIODS}
     for p in target_periods:
         validate_clinic_slot(date_str, p)
+    if doc == "K" and pm_ik_shared is True and "PM" in target_periods:
+        for c in state.clinics:
+            if (not c.cancelled) and c.date == date_str and c.period == "PM" and c.doctor_code == "I":
+                if c.locked_assistants:
+                    raise ValueError(
+                        "該日 Dr.I 午診已有鎖定助理，請先解除鎖定或移除 Dr.I 午診後再設為 I+K 共用診。"
+                    )
     rule = state.doctor_rules.get(doc)
     had_any_before = any((not c.cancelled) and c.date == date_str for c in state.clinics)
 
@@ -3813,9 +3910,15 @@ def set_doctor_day_shifts(
     kept: list[ClinicSession] = []
     existing_periods: set[str] = set()
     for c in state.clinics:
+        if doc == "K" and pm_ik_shared is True and "PM" in target_periods and c.date == date_str and c.period == "PM" and c.doctor_code == "I":
+            continue
+        if doc == "I" and "PM" in target_periods and c.date == date_str and c.period == "PM" and c.doctor_code == "K" and bool(getattr(c, "ik_shared", False)):
+            c.ik_shared = False
         if c.doctor_code == doc and c.date == date_str:
             if c.period in target_periods:
                 c.cancelled = False
+                if pm_ik_shared is not None:
+                    c.ik_shared = bool(pm_ik_shared) if c.period == "PM" else False
                 kept.append(c)
                 existing_periods.add(c.period)
         else:
@@ -3850,6 +3953,7 @@ def set_doctor_day_shifts(
                     designated_candidates=des_cands,
                     designated_min_count=des_min,
                     preferred_assistants=prefs,
+                    ik_shared=bool(pm_ik_shared) if (pm_ik_shared is not None and period == "PM") else False,
                 )
             )
 
@@ -3969,7 +4073,7 @@ def result_covers_full_month_formal(
                 in_scope_by_key[pair] = r
 
             allow_proviso_11 = bool(
-                (state.counting_rules or {}).get("allow_surplus_11_proviso", False)
+                (state.counting_rules or {}).get("allow_surplus_11_proviso", True)
             )
             for wk in required_weeks:
                 for aname, asst_obj in active_reg_by_name.items():
@@ -3979,8 +4083,6 @@ def result_covers_full_month_formal(
                     quota = compute_assistant_week_quota(state, asst_obj, wk, adjacent_states=adjacent_states)
                     if not bool(r.get("data_complete", False)) or not quota.data_complete:
                         return (False, f"週次 {r.get('week_label') or wk} 資料未齊")
-                    if bool(r.get("negative_target", False)) or quota.negative_target:
-                        return (False, f"助理 {aname} 週折抵後目標小於 0（資料待確認）")
                     if "required_clinics" not in r or "actual_clinics" not in r:
                         return (False, f"助理 {aname} 於 {format_week_label(wk)} 缺少應排／實排診數欄位")
                     row_req = int(r["required_clinics"])
@@ -3999,7 +4101,11 @@ def result_covers_full_month_formal(
                         and actual_val == HARD_WEEKLY_CLINIC_CAP - 1
                         and delta_val == -1
                     )
-                    if delta_val != 0 and not proviso_ok:
+                    upper_cap_ok = (
+                        is_capped_upper_bound_assistant(asst_obj)
+                        and 0 <= actual_val <= quota.required_clinics
+                    )
+                    if delta_val != 0 and not proviso_ok and not upper_cap_ok:
                         return (False, f"助理 {aname} 週診次差額不為 0")
 
     return (True, "")
@@ -4280,7 +4386,7 @@ def verify_assistant_pin(state: AppState, assistant_name: str, entered_pin: str)
 
 
 def verify_leader_pin(state: AppState, entered_pin: str) -> bool:
-    """Return True iff `entered_pin` matches `state.leader_pin` (6-digit PIN)."""
+    """Return True iff `entered_pin` matches `state.leader_pin` (8-digit PIN)."""
     if not isinstance(entered_pin, str):
         return False
     return entered_pin.strip() == state.leader_pin
@@ -4521,6 +4627,15 @@ def resolve_holidays_for_week(
     return resolved
 
 
+def is_capped_upper_bound_assistant(asst: Assistant) -> bool:
+    """Return True for non-evening assistants with a reduced weekly cap (<12, e.g. Ruby/Lily cap 10)."""
+    return (
+        (not asst.is_trainee)
+        and (not asst.can_evening)
+        and (0 < int(asst.weekly_target_clinics) < HARD_WEEKLY_CLINIC_CAP)
+    )
+
+
 def compute_assistant_week_quota(
     state: AppState,
     assistant: Union[Assistant, str],
@@ -4552,7 +4667,7 @@ def compute_assistant_week_quota(
     hol_map = resolve_holidays_for_week(state, wk, adjacent_states=adjacent_states)
     hol_dates = sorted(hol_map.keys())
     has_hol = len(hol_dates) > 0
-    holiday_credit = 2 if has_hol else 0  # Max 2 credits per week even if >= 2 holidays
+    holiday_credit = 2 * len(hol_dates)  # Cumulative 2 credits per national holiday in the week
 
     if asst.is_trainee:
         data_complete, missing_dates = is_week_data_complete(state, wk)
@@ -4585,7 +4700,7 @@ def compute_assistant_week_quota(
     base_target = min(HARD_WEEKLY_CLINIC_CAP, max(0, int(asst.weekly_target_clinics)))
     raw_target = base_target - annual_credit - holiday_credit
     required_clinics = max(0, raw_target)
-    negative_target = raw_target < 0
+    negative_target = (raw_target < 0) and (annual_days > 0)
     no_off = is_assistant_week_no_off(state, asst.name, wk)
 
     data_complete, missing_dates = is_week_data_complete(state, wk)
@@ -4597,12 +4712,12 @@ def compute_assistant_week_quota(
     else:
         parts.append("特休 0")
     if holiday_credit > 0:
-        parts.append(f"國假折抵 {holiday_credit}")
+        parts.append(f"國假折抵 {holiday_credit}（{len(hol_dates)}天×2）")
     else:
         parts.append("國假 0")
     formula = f"{' − '.join(parts)} ＝ 應排 {required_clinics} 診"
     if negative_target:
-        formula += f"（原始目標 {raw_target} < 0，資料待確認）"
+        formula += f"（原始目標 {raw_target} < 0，歸 0 不排診，請人工確認）"
     elif is_full_week_annual:
         formula += "（整週特休 0 診）"
     elif no_off:
@@ -4856,15 +4971,15 @@ def validate_schedule_inputs(
                 pending_issues.append(issue)
                 all_issues.append(issue)
 
-        # 4. Strictly 1 排休 per week & raw_target >= 0
+        # 4. Up to 2 排休 per week & raw_target >= 0
         for wk in targets:
             mon_sat = set(week_workdates_mon_sat(wk))
             sched_in_wk = sorted(d for d in sched_set if d in mon_sat)
-            if len(sched_in_wk) > 1:
+            if len(sched_in_wk) > 2:
                 lbl = format_week_label(wk)
                 msg = (
                     f"資料待確認：{asst.name} 在 {lbl} 標記了 {len(sched_in_wk)} 天排休"
-                    f"（{', '.join(sched_in_wk)}；每週僅限 1 天排休）"
+                    f"（{', '.join(sched_in_wk)}；每週最多 2 天排休）"
                 )
                 issue = ValidationIssue(
                     code="excess_weekly_off",
@@ -4890,13 +5005,12 @@ def validate_schedule_inputs(
             if q.negative_target:
                 issue = ValidationIssue(
                     code="NEGATIVE_WEEKLY_TARGET",
-                    severity="error",
-                    status_tag="資料待確認",
-                    message=f"資料待確認：{asst.name} 在 {format_week_label(wk)} 折抵後目標 {q.raw_target} < 0（特休 {q.annual_leave_days} 天）",
+                    severity="warning",
+                    status_tag="人工確認提示",
+                    message=f"人工確認提示：{asst.name} 在 {format_week_label(wk)} 折抵後目標 {q.raw_target} < 0（已歸 0 不排診，請人工處理）",
                     assistant_name=asst.name,
                     week_key=wk,
                 )
-                pending_issues.append(issue)
                 all_issues.append(issue)
 
     # 5. Missing weekly offs
@@ -5209,7 +5323,7 @@ def load_roster_authority(state_dir: Union[str, Path]) -> Optional[dict[str, Any
         raw = json.load(f)
     if not isinstance(raw, dict):
         raise ValueError("portal_authority.json 格式錯誤：根節點必須為物件")
-    leader_pin = validate_pin(raw.get("leader_pin", DEFAULT_LEADER_PIN), 6, "leader_pin")
+    leader_pin = _migrate_loaded_leader_pin(raw.get("leader_pin", DEFAULT_LEADER_PIN))
     raw_assts = raw.get("assistants", {})
     if not isinstance(raw_assts, dict):
         raise ValueError("portal_authority.json 格式錯誤：assistants 必須為物件")
@@ -5241,7 +5355,7 @@ def _write_roster_authority_payload(
     leader_pin: str,
     assistants_map: dict[str, Assistant],
 ) -> Path:
-    norm_leader_pin = validate_pin(leader_pin, 6, "leader_pin")
+    norm_leader_pin = validate_pin(leader_pin, 8, "老闆密碼 leader_pin")
     assts_payload: dict[str, dict[str, Any]] = {}
     for name, asst in sorted(assistants_map.items()):
         d = asst.to_dict()
@@ -5311,7 +5425,7 @@ def patch_roster_authority(
         base_assistants = copy.deepcopy(fallback_state.assistants)
 
     if leader_pin is not None:
-        base_leader_pin = validate_pin(leader_pin, 6, "leader_pin")
+        base_leader_pin = validate_pin(leader_pin, 8, "老闆密碼 leader_pin")
     if updated_assistants is not None:
         for name, asst in updated_assistants.items():
             cloned = copy.deepcopy(asst)
@@ -5389,7 +5503,7 @@ def apply_roster_and_credentials_to_state(
         return False
 
     changed = False
-    norm_leader_pin = validate_pin(leader_pin, 6, "leader_pin")
+    norm_leader_pin = validate_pin(leader_pin, 8, "老闆密碼 leader_pin")
     if target_state.leader_pin != norm_leader_pin:
         target_state.leader_pin = norm_leader_pin
         changed = True

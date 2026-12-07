@@ -43,6 +43,7 @@ from dental_scheduler.models import (
     week_end_saturday,
     week_key_for_date,
     week_start_sunday,
+    week_workdates_mon_sat,
     weeks_in_cycle,
 )
 from dental_scheduler.solver import ScheduleResult
@@ -223,7 +224,7 @@ class CalendarTab(QtWidgets.QWidget):
         self.on_save_default_leave_template = on_save_default_leave_template
         self.on_apply_default_leave_template = on_apply_default_leave_template
 
-        self._calendar_mode: str = "doctor"
+        self._calendar_mode: str = "assistant"
         self._loaded_ym: tuple[int, int] = (0, 0)
         self._doc_grid_cycle: Optional[int] = None
         self._leave_grid_cycle: Optional[int] = None
@@ -234,6 +235,8 @@ class CalendarTab(QtWidgets.QWidget):
         self._leave_click_mode: str = "scheduled_off"
         self._leave_override_reminder: str = ""
         self._last_leave_action_message: str = ""
+        self._team_overview_user_resized: bool = False
+        self._sizing_team_overview: bool = False
 
         self.doctor_filter_checks: dict[str, QtWidgets.QCheckBox] = {}
         self._assistant_status_chips: dict[str, QtWidgets.QPushButton] = {}
@@ -395,38 +398,30 @@ class CalendarTab(QtWidgets.QWidget):
         # ---- Top Unified Mode Switcher Bar ----
         mode_card = QtWidgets.QFrame()
         mode_card.setObjectName("Card")
+        mode_card.setVisible(False)
         m_lay = QtWidgets.QHBoxLayout(mode_card)
         m_lay.setContentsMargins(8, 5, 8, 5)
         m_lay.setSpacing(6)
 
         self.btn_mode_doctor = QtWidgets.QPushButton("🩺 醫師診次月曆")
         self.btn_mode_doctor.setCheckable(True)
-        self.btn_mode_doctor.setChecked(True)
+        self.btn_mode_doctor.setChecked(False)
         self.btn_mode_doctor.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.btn_mode_doctor.clicked.connect(lambda: self.set_calendar_mode("doctor"))
+        self.btn_mode_doctor.setVisible(False)
         m_lay.addWidget(self.btn_mode_doctor)
 
         self.btn_mode_assistant = QtWidgets.QPushButton("🗓️ 助理排假月曆")
         self.btn_mode_assistant.setCheckable(True)
-        self.btn_mode_assistant.setChecked(False)
+        self.btn_mode_assistant.setChecked(True)
         self.btn_mode_assistant.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.btn_mode_assistant.clicked.connect(lambda: self.set_calendar_mode("assistant"))
+        self.btn_mode_assistant.setVisible(False)
         m_lay.addWidget(self.btn_mode_assistant)
 
-        self.cycle_badge = QtWidgets.QLabel("")
-        self.cycle_badge.setMinimumWidth(0)
-        self.cycle_badge.setStyleSheet(
-            f"background:{COLORS['primary_soft']}; color:{COLORS['primary']}; "
-            "font-weight:700; padding:3px 8px; border-radius:4px;"
-        )
-        m_lay.addWidget(self.cycle_badge)
-
-        self.selected_date_badge = QtWidgets.QLabel("")
-        self.selected_date_badge.setMinimumWidth(0)
-        self.selected_date_badge.setStyleSheet(
-            "background:#F1F5F9; color:#334155; font-weight:700; padding:3px 8px; border-radius:4px;"
-        )
-        m_lay.addWidget(self.selected_date_badge)
+        cal_title_lbl = QtWidgets.QLabel("🗓️ 助理排假與四週鎖定月曆")
+        cal_title_lbl.setStyleSheet(f"font-size:10pt; font-weight:700; color:{COLORS['text']};")
+        m_lay.addWidget(cal_title_lbl)
 
         self.trial_demo_badge = QtWidgets.QLabel("試排資料")
         self.trial_demo_badge.setStyleSheet(
@@ -449,6 +444,7 @@ class CalendarTab(QtWidgets.QWidget):
         self.mode_stack = QtWidgets.QStackedWidget()
         self.mode_stack.addWidget(self._build_doctor_page())
         self.mode_stack.addWidget(self._build_assistant_page())
+        self.mode_stack.setCurrentIndex(1)
         outer.addWidget(self.mode_stack, 1)
 
         self._update_mode_button_styles()
@@ -489,6 +485,7 @@ class CalendarTab(QtWidgets.QWidget):
         self.btn_doc_prev_cycle.setFixedWidth(26)
         self.btn_doc_prev_cycle.setToolTip("切換上一四週週期")
         self.btn_doc_prev_cycle.clicked.connect(lambda: self.select_cycle(max(1, self._active_cycle - 1)))
+        self.btn_doc_prev_cycle.setVisible(False)
         row1.addWidget(self.btn_doc_prev_cycle)
 
         self.doc_cycle_cb = QtWidgets.QComboBox()
@@ -501,6 +498,7 @@ class CalendarTab(QtWidgets.QWidget):
         self.btn_doc_next_cycle.setFixedWidth(26)
         self.btn_doc_next_cycle.setToolTip("切換下一四週週期")
         self.btn_doc_next_cycle.clicked.connect(lambda: self.select_cycle(self._active_cycle + 1))
+        self.btn_doc_next_cycle.setVisible(False)
         row1.addWidget(self.btn_doc_next_cycle)
 
         lbl = QtWidgets.QLabel("醫師篩選：")
@@ -660,6 +658,7 @@ class CalendarTab(QtWidgets.QWidget):
         self.btn_prev_cycle.setFixedWidth(26)
         self.btn_prev_cycle.setToolTip("切換上一四週週期")
         self.btn_prev_cycle.clicked.connect(lambda: self.select_cycle(max(1, self._active_cycle - 1)))
+        self.btn_prev_cycle.setVisible(False)
         r1.addWidget(self.btn_prev_cycle)
 
         self.leave_cycle_cb = QtWidgets.QComboBox()
@@ -672,6 +671,7 @@ class CalendarTab(QtWidgets.QWidget):
         self.btn_next_cycle.setFixedWidth(26)
         self.btn_next_cycle.setToolTip("切換下一四週週期")
         self.btn_next_cycle.clicked.connect(lambda: self.select_cycle(self._active_cycle + 1))
+        self.btn_next_cycle.setVisible(False)
         r1.addWidget(self.btn_next_cycle)
 
         st_off = LEAVE_CATEGORY_STYLES["scheduled_off"]
@@ -701,6 +701,7 @@ class CalendarTab(QtWidgets.QWidget):
         self.btn_clear_leave = QtWidgets.QPushButton("清除假別")
         self.btn_clear_leave.setToolTip("清除所選日期的排休與特休")
         self.btn_clear_leave.clicked.connect(self._clear_selected_dates_leave)
+        self.btn_clear_leave.setVisible(False)
         r1.addWidget(self.btn_clear_leave)
 
         self.chk_batch_select = QtWidgets.QCheckBox("批次選取（多選特休）")
@@ -755,6 +756,7 @@ class CalendarTab(QtWidgets.QWidget):
         self.btn_lock_week.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.btn_lock_week.setToolTip("須先選滿本週期（四週）4 個排休，方可鎖定該助理本週期排休")
         self.btn_lock_week.clicked.connect(self._toggle_selected_week_lock)
+        self.btn_lock_week.setVisible(False)
         r2.addWidget(self.btn_lock_week)
 
         self.lock_switch = ToggleSwitch(
@@ -773,21 +775,25 @@ class CalendarTab(QtWidgets.QWidget):
         self.btn_jump_schedule = QtWidgets.QPushButton("前往該週班表")
         self.btn_jump_schedule.setObjectName("PrimaryBtn")
         self.btn_jump_schedule.clicked.connect(self._emit_jump_schedule)
+        self.btn_jump_schedule.setVisible(False)
         r2.addWidget(self.btn_jump_schedule)
 
         self.btn_jump_print = QtWidgets.QPushButton("前往列印預覽")
         self.btn_jump_print.clicked.connect(self._emit_jump_print)
+        self.btn_jump_print.setVisible(False)
         r2.addWidget(self.btn_jump_print)
 
         r2.addStretch(1)
 
         self.btn_load_demo_leave = QtWidgets.QPushButton("載入示範排假（Aria/Mia）")
         self.btn_load_demo_leave.clicked.connect(self._on_load_demo_leave)
+        self.btn_load_demo_leave.setVisible(False)
         r2.addWidget(self.btn_load_demo_leave)
 
         self.btn_clear_demo_leave = QtWidgets.QPushButton("清除示範資料")
         self.btn_clear_demo_leave.setStyleSheet(f"color:{COLORS['danger']};")
         self.btn_clear_demo_leave.clicked.connect(self._on_clear_demo_leave)
+        self.btn_clear_demo_leave.setVisible(False)
         r2.addWidget(self.btn_clear_demo_leave)
 
         c_outer.addLayout(r2)
@@ -816,13 +822,19 @@ class CalendarTab(QtWidgets.QWidget):
         self.team_leave_overview_table.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.team_leave_overview_table.setHorizontalScrollMode(QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel)
         overview_hdr = self.team_leave_overview_table.horizontalHeader()
+        overview_hdr.setMinimumSectionSize(76)
         overview_hdr.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
         overview_hdr.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
         overview_hdr.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.Interactive)
         overview_hdr.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeMode.Interactive)
         overview_hdr.setStretchLastSection(True)
-        self.team_leave_overview_table.setColumnWidth(2, 260)
-        self.team_leave_overview_table.setColumnWidth(3, 240)
+        self._sizing_team_overview = True
+        try:
+            self.team_leave_overview_table.setColumnWidth(2, 560)
+            self.team_leave_overview_table.setColumnWidth(3, 560)
+        finally:
+            self._sizing_team_overview = False
+        overview_hdr.sectionResized.connect(self._on_team_overview_section_resized)
         self.team_leave_overview_table.cellClicked.connect(self._on_team_overview_cell_clicked)
         self.team_leave_overview_table.cellActivated.connect(self._on_team_overview_cell_activated)
         self.team_leave_overview_table.cellDoubleClicked.connect(self._on_team_overview_cell_activated)
@@ -871,6 +883,17 @@ class CalendarTab(QtWidgets.QWidget):
         s_lay.setContentsMargins(8, 8, 8, 8)
         s_lay.setSpacing(8)
         s_lay.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
+
+        self.overwork_warning_label = QtWidgets.QLabel("")
+        self.overwork_warning_label.setWordWrap(True)
+        self.overwork_warning_label.setMinimumWidth(0)
+        self.overwork_warning_label.setStyleSheet(
+            "font-size: 16pt; font-weight: 900; color: #DC2626; "
+            "background: #FEF2F2; border: 2px solid #DC2626; "
+            "border-radius: 10px; padding: 10px 12px;"
+        )
+        self.overwork_warning_label.setVisible(False)
+        s_lay.addWidget(self.overwork_warning_label)
 
         # Card 1: Selected Week Quota Summary
         self.week_summary_card = QtWidgets.QFrame()
@@ -1251,18 +1274,9 @@ class CalendarTab(QtWidgets.QWidget):
 
     def _update_header_badges(self) -> None:
         state = self.get_state()
-        self.trial_demo_badge.setVisible(bool(state.is_trial_demo_data))
+        self.trial_demo_badge.setVisible(False)
         if self._selected_date:
-            c_idx = cycle_index_for_date(self._selected_date)
-            self._active_cycle = c_idx
-            c_start, c_end = cycle_date_range(c_idx)
-            self.cycle_badge.setText(
-                f"第 {c_idx} 週期 ({c_start.month}/{c_start.day}–{c_end.month}/{c_end.day})"
-            )
-            self.selected_date_badge.setText(f"選取：{format_short_date(self._selected_date)}")
-        else:
-            self.cycle_badge.setText("")
-            self.selected_date_badge.setText("")
+            self._active_cycle = cycle_index_for_date(self._selected_date)
 
     # ------------------------------------------------------------------
     # Doctor Calendar Rendering & Interaction
@@ -1800,6 +1814,7 @@ class CalendarTab(QtWidgets.QWidget):
             else:
                 tbl.clearSelection()
             tbl.blockSignals(False)
+            QtCore.QTimer.singleShot(0, self._center_team_overview_split)
         else:
             for a in regular_assistants:
                 if is_assistant_cycle_locked(state, a.name, c_idx):
@@ -1816,6 +1831,33 @@ class CalendarTab(QtWidgets.QWidget):
                 f"👥 助理登記已鎖 {locked_count}/{len(regular_assistants)} 人｜"
                 f"排休 {total_sched_days} 天｜特休 {total_annual_days} 天"
             )
+
+    def _on_team_overview_section_resized(self, logical_index: int, _old: int, _new: int) -> None:
+        if not self._sizing_team_overview and logical_index == 2:
+            self._team_overview_user_resized = True
+
+    def _center_team_overview_split(self) -> None:
+        if self._team_overview_user_resized or not hasattr(self, "team_leave_overview_table"):
+            return
+        tbl = self.team_leave_overview_table
+        vp_w = tbl.viewport().width()
+        if vp_w <= 200:
+            return
+        rem = max(0, vp_w - tbl.columnWidth(0) - tbl.columnWidth(1))
+        half = max(220, rem // 2)
+        self._sizing_team_overview = True
+        try:
+            tbl.setColumnWidth(2, half)
+        finally:
+            self._sizing_team_overview = False
+
+    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._center_team_overview_split()
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
+        QtCore.QTimer.singleShot(0, self._center_team_overview_split)
 
     def _on_team_overview_cell_clicked(self, row: int, _col: int) -> None:
         item = self.team_leave_overview_table.item(row, 0)
@@ -2164,35 +2206,35 @@ class CalendarTab(QtWidgets.QWidget):
             self._notify_leave_changed()
             return True
 
-        # Reject selecting >1 date within the SAME Sun-Sat week in one batch
+        # Reject selecting >2 dates within the SAME Sun-Sat week in one batch
         by_week: dict[str, list[str]] = {}
         for d in targets:
             by_week.setdefault(week_key_for_date(d), []).append(d)
-        multi_weeks = {wk: ds for wk, ds in by_week.items() if len(ds) > 1}
+        multi_weeks = {wk: ds for wk, ds in by_week.items() if len(ds) > 2}
         if multi_weeks:
             desc = "；".join(f"{format_week_label(wk)}（{', '.join(ds)}）" for wk, ds in sorted(multi_weeks.items()))
             self._last_leave_action_message = (
-                f"每人每週僅能選 1 天排休，同一週不可同時選取多日：{desc}。"
+                f"每人每週最多選 2 天排休，同一週不可同時選取超過 2 日：{desc}。"
             )
             if popups_enabled(self):
-                QtWidgets.QMessageBox.warning(self, "每週限選 1 天排休", self._last_leave_action_message)
+                QtWidgets.QMessageBox.warning(self, "每週最多選 2 天排休", self._last_leave_action_message)
             return False
 
-        # Detect explicit replacements (existing other 排休 in same week)
-        week_replacements: list[tuple[str, list[str], str]] = []
+        # Only replace earliest existing off day(s) when existing + new exceeds 2 in the same week
+        week_replacements: list[tuple[str, list[str], list[str]]] = []
         for wk, ds in sorted(by_week.items()):
-            new_d = ds[0]
-            existing_other = [
-                ed for ed in asst.scheduled_off_dates if week_key_for_date(ed) == wk and ed != new_d
-            ]
-            if existing_other:
-                week_replacements.append((wk, existing_other, new_d))
+            existing_other = sorted(
+                ed for ed in asst.scheduled_off_dates if week_key_for_date(ed) == wk and ed not in ds
+            )
+            excess = len(existing_other) + len(ds) - 2
+            if excess > 0:
+                week_replacements.append((wk, existing_other[:excess], ds))
 
         if week_replacements and popups_enabled(self):
             lines: list[str] = []
-            for _wk, old_ds, new_d in week_replacements:
+            for _wk, old_ds, new_ds in week_replacements:
                 lines.append(
-                    f"• 該週已有排休 {', '.join(old_ds)}，每人每週限選 1 天排休，是否改為 {new_d}？"
+                    f"• 該週已有排休，每人每週最多選 2 天排休，是否改以 {', '.join(new_ds)} 取代最早的 {', '.join(old_ds)}？"
                 )
             ans = QtWidgets.QMessageBox.question(
                 self,
@@ -2205,8 +2247,8 @@ class CalendarTab(QtWidgets.QWidget):
                 self._last_leave_action_message = "已取消變更排休日。"
                 return False
 
-        # Apply atomically (ensuring strictly <= 1 排休 per week & clearing no-off override on that week)
-        for wk, old_ds, _new_d in week_replacements:
+        # Apply atomically (ensuring <= 2 排休 per week & clearing no-off override on that week)
+        for _wk, old_ds, _new_ds in week_replacements:
             for old_d in old_ds:
                 set_assistant_scheduled_off(asst, old_d, False)
         for d in targets:
@@ -2218,6 +2260,24 @@ class CalendarTab(QtWidgets.QWidget):
         self._render_leave_calendar()
         self._render_weekly_summary_panel()
         self._notify_leave_changed()
+
+        if not getattr(asst, "is_trainee", False) and popups_enabled(self):
+            overwork_triggered = False
+            for wk in sorted(by_week):
+                mon_sat = set(week_workdates_mon_sat(wk))
+                sched_in_wk = [d for d in asst.scheduled_off_dates if d in mon_sat]
+                annual_in_wk = [d for d in asst.annual_leave_dates if d in mon_sat]
+                if len(sched_in_wk) >= 2 and len(annual_in_wk) == 0:
+                    overwork_triggered = True
+                    break
+            if overwork_triggered:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "⚠️ 過勞風險警告",
+                    "警告：連續12診 過勞！！\n\n"
+                    "本週已點選 2 天排休且未請特休，將會排成「四天連上 12 診」，"
+                    "請務必留意身體負荷（系統不限制，仍已為您登記；若要排滿 12 診其中 1 天需排休在週六）。",
+                )
         return True
 
     def _apply_annual_leave(self) -> bool:
@@ -2695,6 +2755,26 @@ class CalendarTab(QtWidgets.QWidget):
 
         # Validation warnings (資料待確認) & missing weekly offs scoped to active 4-week cycle
         cyc_week_keys = weeks_in_cycle(max(1, int(self._active_cycle or 1)))
+        if hasattr(self, "overwork_warning_label"):
+            has_overwork = False
+            needs_sat_note = False
+            if asst is not None and not getattr(asst, "is_trainee", False):
+                for cyc_wk in cyc_week_keys:
+                    mon_sat = set(week_workdates_mon_sat(cyc_wk))
+                    sched_in_wk = [d for d in asst.scheduled_off_dates if d in mon_sat]
+                    annual_in_wk = [d for d in asst.annual_leave_dates if d in mon_sat]
+                    if len(sched_in_wk) >= 2 and len(annual_in_wk) == 0:
+                        has_overwork = True
+                        if not any(dt.date.fromisoformat(d).weekday() == 5 for d in sched_in_wk):
+                            needs_sat_note = True
+            if has_overwork:
+                warn_txt = "⚠️ 警告：連續12診 過勞！！\n本週選 2 天排休且未請特休，將排成四天連上 12 診，請留意身體負荷！"
+                if needs_sat_note:
+                    warn_txt += "\n（提示：其中 1 天排休需選在週六才能排滿 12 診）"
+                self.overwork_warning_label.setText(warn_txt)
+                self.overwork_warning_label.setVisible(True)
+            else:
+                self.overwork_warning_label.setVisible(False)
         val = validate_schedule_inputs(state, week_keys=cyc_week_keys)
         if val.pending_confirmation_issues:
             lines = [f"• {iss.message}" for iss in val.pending_confirmation_issues[:8]]

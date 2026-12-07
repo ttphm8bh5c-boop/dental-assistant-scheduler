@@ -39,5 +39,5 @@ if errorlevel 1 (
 )
 
 echo.
-echo [完成] 已產生離線安裝檔：dist\installer\牙科助理排版安裝檔_v1.2.exe
+echo [完成] 已產生離線安裝檔：dist\installer\牙科助理排版安裝檔_v1.4.exe
 endlocal

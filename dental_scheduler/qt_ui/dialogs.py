@@ -1424,7 +1424,7 @@ class HolidayManagerDialog(QtWidgets.QDialog):
 
         banner = QtWidgets.QLabel(
             f"🎌 <b>國定假日週規範：</b>凡該週（週日～週六）內包含任一日「國定假日」（如國慶日、中秋節、端午節、元旦），"
-            f"該週每位助理各折抵 <b>2 診</b>（同一週有多個國定假日也只折抵 1 次；無特休時應排 <b>{self.state.holiday_weekly_clinic_cap} 診</b>）。"
+            f"該週每一個國定假日皆累計折抵 <b>2 診</b>（例如同週 2 個國假減排 4 診；1 個國假無特休時應排 <b>{self.state.holiday_weekly_clinic_cap} 診</b>）。"
         )
         banner.setWordWrap(True)
         banner.setStyleSheet(

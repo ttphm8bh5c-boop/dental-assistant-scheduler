@@ -239,6 +239,12 @@ class ManualAssistantFillDialog(QtWidgets.QDialog):
         self.chk_sort_busiest.setChecked(True)
         self.chk_sort_busiest.toggled.connect(self.refresh_rows)
         filter_row.addWidget(self.chk_sort_busiest)
+
+        self.chk_allow_override = QtWidgets.QCheckBox("🔓 允許自由彈性補班（系統僅溫馨提醒、不強制阻擋）")
+        self.chk_allow_override.setChecked(False)
+        self.chk_allow_override.toggled.connect(self.refresh_rows)
+        filter_row.addWidget(self.chk_allow_override)
+
         filter_row.addStretch(1)
         lay.addLayout(filter_row)
 
@@ -308,7 +314,8 @@ class ManualAssistantFillDialog(QtWidgets.QDialog):
         entries = suggest_manual_clinics_for_assistant(
             state, result, self.assistant_name, self.week_key, adjacent_states=self.adjacent_states
         )
-        if self.chk_only_available.isChecked():
+        allow_ov = bool(self.chk_allow_override.isChecked())
+        if self.chk_only_available.isChecked() and not allow_ov:
             entries = [e for e in entries if e["is_assigned"] or not e["hard_blocked"]]
         if not self.chk_sort_busiest.isChecked():
             p_idx = {p: i for i, p in enumerate(PERIODS)}
@@ -354,18 +361,31 @@ class ManualAssistantFillDialog(QtWidgets.QDialog):
                 self.cand_table.setItem(r_i, c_i, it)
 
             cid = e["clinic_id"]
+            slot_ok, _slot_reason = is_clinic_slot_allowed(e["date"], e["period"])
             if e["is_assigned"]:
                 btn = QtWidgets.QPushButton("✖ 移除")
                 btn.setStyleSheet(
                     "QPushButton { background:#FEE2E2; color:#B91C1C; border:1px solid #FCA5A5; font-weight:700; padding:2px 8px; border-radius:4px; }"
                 )
-                btn.clicked.connect(lambda _c=False, c_id=cid: self.toggle_clinic(c_id, add=False))
+                btn.clicked.connect(
+                    lambda _c=False, c_id=cid, ov=allow_ov: self.toggle_clinic(c_id, add=False, allow_override=ov)
+                )
             elif not e["hard_blocked"]:
                 btn = QtWidgets.QPushButton("➕ 補排此診")
                 btn.setObjectName("PrimaryBtn")
                 btn.clicked.connect(
+                    lambda _c=False, c_id=cid, wrns=list(e["warnings"]), dt_s=date_txt, dc_s=doc_txt, ov=allow_ov:
+                    self._confirm_and_add(c_id, wrns, dt_s, dc_s, allow_override=ov)
+                )
+            elif allow_ov and slot_ok:
+                btn = QtWidgets.QPushButton("⚠ 仍要補排")
+                btn.setStyleSheet(
+                    f"QPushButton {{ background:{COLORS['warning_soft']}; color:#92400E; border:1px solid {COLORS['warning_border']}; font-weight:700; padding:2px 8px; border-radius:4px; }}"
+                )
+                btn.setToolTip("\n".join(e["warnings"]))
+                btn.clicked.connect(
                     lambda _c=False, c_id=cid, wrns=list(e["warnings"]), dt_s=date_txt, dc_s=doc_txt:
-                    self._confirm_and_add(c_id, wrns, dt_s, dc_s)
+                    self._confirm_and_add(c_id, wrns, dt_s, dc_s, allow_override=True)
                 )
             else:
                 btn = QtWidgets.QPushButton("不可排")
@@ -375,20 +395,32 @@ class ManualAssistantFillDialog(QtWidgets.QDialog):
 
         self.cand_table.resizeColumnsToContents()
 
-    def _confirm_and_add(self, clinic_id: str, warnings: list[str], date_txt: str, doc_txt: str) -> None:
+    def _confirm_and_add(
+        self,
+        clinic_id: str,
+        warnings: list[str],
+        date_txt: str,
+        doc_txt: str,
+        allow_override: bool = False,
+    ) -> None:
         if warnings and popups_enabled(self):
             ans = QtWidgets.QMessageBox.question(
                 self,
-                "確認手動補排（含軟性提醒）",
-                f"將「{self.assistant_name}」手動補排至：\n{date_txt}｜{doc_txt}\n\n注意事項：\n• "
+                "確認手動補排（提醒但不強制）",
+                f"將「{self.assistant_name}」手動補排至：\n{date_txt}｜{doc_txt}\n\n系統提醒：\n• "
                 + "\n• ".join(warnings)
                 + "\n\n確定仍要手動補排並確認？",
             )
             if ans != QtWidgets.QMessageBox.StandardButton.Yes:
                 return
-        self.toggle_clinic(clinic_id, add=True)
+        self.toggle_clinic(clinic_id, add=True, allow_override=allow_override)
 
-    def toggle_clinic(self, clinic_id: str, add: bool) -> Optional[ScheduleResult]:
+    def toggle_clinic(
+        self,
+        clinic_id: str,
+        add: bool,
+        allow_override: bool = False,
+    ) -> Optional[ScheduleResult]:
         state = self.get_state()
         if state.finalized:
             show_finalized_locked_info(self, "月份已定案鎖死", "本月班表已定案鎖死，無法手動補班或修改人員。")
@@ -399,7 +431,7 @@ class ManualAssistantFillDialog(QtWidgets.QDialog):
         else:
             new_ca = {c.id: list(c.locked_assistants) for c in state.active_clinics()}
 
-        if add:
+        if add and not allow_override:
             ev_man = evaluate_manual_clinic_assignment(
                 state,
                 clinic_id,
@@ -412,6 +444,19 @@ class ManualAssistantFillDialog(QtWidgets.QDialog):
                 if popups_enabled(self):
                     QtWidgets.QMessageBox.warning(self, "不可手動補排", msg)
                 raise ValueError(msg)
+
+        clinic = state.get_clinic(clinic_id)
+        if clinic is None:
+            return None
+        cur_tks = list(cur_res.target_week_keys) if (cur_res is not None and getattr(cur_res, "target_week_keys", None)) else None
+        if cur_tks is not None and week_key_for_date(clinic.date) not in set(cur_tks):
+            if popups_enabled(self):
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "未納入局部班表",
+                    "目前班表為局部單週結果，尚未包含此門診所屬週次，請先針對該週或整週期排班後再手動調整。",
+                )
+            return None
 
         cur_list = list(new_ca.get(clinic_id, []))
         if add:
@@ -426,13 +471,382 @@ class ManualAssistantFillDialog(QtWidgets.QDialog):
             cur_res,
             new_ca,
             adjacent_states=self.adjacent_states,
-            target_week_keys=weeks_in_cycle(self.cycle_idx),
+            target_week_keys=cur_tks if cur_tks is not None else weeks_in_cycle(self.cycle_idx),
+            validate_assignments=not allow_override,
         )
         res_saved = self.on_manual_result_updated(updated)
         if res_saved is False:
             return None
         self.refresh_rows()
         return updated
+
+
+class ManualClinicCellEditorDialog(QtWidgets.QDialog):
+    """Click any clinic cell after AI solve to manually add, remove, or swap staff (reminds without blocking)."""
+
+    def __init__(
+        self,
+        parent: Optional[QtWidgets.QWidget],
+        get_state: Callable[[], AppState],
+        get_result: Callable[[], Optional[ScheduleResult]],
+        clinic_id: str,
+        cycle_idx: int,
+        adjacent_states: list[AppState],
+        on_manual_result_updated: Callable[[ScheduleResult], bool],
+        on_open_advanced_editor: Optional[Callable[[ClinicSession], None]] = None,
+        on_undo: Optional[Callable[[], bool]] = None,
+        can_undo: Optional[Callable[[], bool]] = None,
+    ):
+        super().__init__(parent)
+        self.get_state = get_state
+        self.get_result = get_result
+        self.clinic_id = clinic_id
+        self.cycle_idx = max(1, int(cycle_idx))
+        self.adjacent_states = list(adjacent_states or [])
+        self.on_manual_result_updated = on_manual_result_updated
+        self.on_open_advanced_editor = on_open_advanced_editor
+        self.on_undo = on_undo
+        self.can_undo = can_undo
+
+        state = self.get_state()
+        clinic = state.get_clinic(clinic_id)
+        if clinic is not None:
+            rule = state.doctor_rules.get(clinic.doctor_code)
+            doc_disp = format_doctor_display(clinic.doctor_code, rule.name if rule else "")
+            p_zh = PERIOD_LABELS.get(clinic.period, clinic.period)
+            self.setWindowTitle(f"✏️ 人工填格／調班 — {format_short_date(clinic.date)} {p_zh} {doc_disp}")
+        else:
+            self.setWindowTitle("✏️ 人工填格／調班")
+        self.resize(900, 620)
+
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(8)
+
+        self.header_lbl = QtWidgets.QLabel("")
+        self.header_lbl.setWordWrap(True)
+        self.header_lbl.setStyleSheet(
+            f"background:{COLORS['surface_alt']}; border:1px solid {COLORS['border']}; border-radius:6px; "
+            "padding:8px 10px; font-weight:700;"
+        )
+        lay.addWidget(self.header_lbl)
+
+        tip_lbl = QtWidgets.QLabel(
+            "💡 AI 算完初稿後就交還給現場決定！您可以直接點上方「✖ 移除」或下方「➕ 填入」（不會重算或打亂其他診次）；若有排休或連續班型提醒，系統只會溫馨提示、不會強制阻擋，隨時也可按左下角「↩️ 復原剛才調整」回復。"
+        )
+        tip_lbl.setWordWrap(True)
+        tip_lbl.setStyleSheet(
+            f"background:{COLORS['primary_soft']}; color:#1E3A8A; border:1px solid #BFDBFE; "
+            "border-radius:6px; padding:6px 10px; font-size:8.6pt; font-weight:700;"
+        )
+        lay.addWidget(tip_lbl)
+
+        # Current assigned staff section
+        cur_grp = QtWidgets.QGroupBox("目前已填入本診人員")
+        cur_v = QtWidgets.QVBoxLayout(cur_grp)
+        cur_v.setSpacing(6)
+
+        self.assigned_host = QtWidgets.QWidget()
+        self.assigned_flow = QtWidgets.QHBoxLayout(self.assigned_host)
+        self.assigned_flow.setContentsMargins(0, 0, 0, 0)
+        self.assigned_flow.setSpacing(6)
+        cur_v.addWidget(self.assigned_host)
+        lay.addWidget(cur_grp)
+
+        # Candidate assistants table
+        cand_grp = QtWidgets.QGroupBox("一鍵填入人員（餘診不足優先置頂）")
+        cand_v = QtWidgets.QVBoxLayout(cand_grp)
+        self.cand_table = QtWidgets.QTableWidget(0, 4)
+        self.cand_table.setHorizontalHeaderLabels([
+            "助理姓名",
+            "本週實排／應排（尚缺）",
+            "系統溫馨提醒（僅提醒、不強制）",
+            "填入本診",
+        ])
+        hdr = self.cand_table.horizontalHeader()
+        hdr.setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        self.cand_table.verticalHeader().setVisible(False)
+        self.cand_table.verticalHeader().setDefaultSectionSize(30)
+        self.cand_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.cand_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        cand_v.addWidget(self.cand_table, 1)
+        lay.addWidget(cand_grp, 1)
+
+        # Footer
+        btn_row = QtWidgets.QHBoxLayout()
+        self.btn_undo = QtWidgets.QPushButton("↩️ 復原剛才調整")
+        self.btn_undo.clicked.connect(self._handle_undo)
+        btn_row.addWidget(self.btn_undo)
+
+        self.btn_advanced = QtWidgets.QPushButton("⚙️ 進階：編輯門診時間／人數／停診")
+        self.btn_advanced.clicked.connect(self._handle_open_advanced)
+        btn_row.addWidget(self.btn_advanced)
+
+        btn_row.addStretch(1)
+        self.btn_close = QtWidgets.QPushButton("完成關閉")
+        self.btn_close.setObjectName("PrimaryBtn")
+        self.btn_close.clicked.connect(self.accept)
+        btn_row.addWidget(self.btn_close)
+        lay.addLayout(btn_row)
+
+        self.refresh_view()
+
+    def _current_assignments_copy(self) -> dict[str, list[str]]:
+        state = self.get_state()
+        cur_res = self.get_result()
+        if cur_res is not None and getattr(cur_res, "has_incumbent", True):
+            return {k: list(v) for k, v in cur_res.clinic_assignments.items()}
+        return {c.id: list(c.locked_assistants) for c in state.active_clinics()}
+
+    def _commit_assignments(self, new_ca: dict[str, list[str]], allow_override: bool = True) -> Optional[ScheduleResult]:
+        state = self.get_state()
+        if state.finalized:
+            show_finalized_locked_info(self, "月份已定案鎖死", "本月班表已定案鎖死，無法手動調班。")
+            return None
+        clinic = state.get_clinic(self.clinic_id)
+        if clinic is None:
+            return None
+        slot_ok, slot_reason = is_clinic_slot_allowed(clinic.date, clinic.period)
+        if not slot_ok:
+            if popups_enabled(self):
+                QtWidgets.QMessageBox.warning(self, "固定休診時段", slot_reason)
+            raise ValueError(slot_reason)
+
+        cur_res = self.get_result()
+        preserved_weeks = (
+            list(cur_res.target_week_keys)
+            if (cur_res is not None and getattr(cur_res, "target_week_keys", None))
+            else weeks_in_cycle(self.cycle_idx)
+        )
+        if (
+            cur_res is not None
+            and getattr(cur_res, "target_week_keys", None)
+            and week_key_for_date(clinic.date) not in set(preserved_weeks)
+        ):
+            if popups_enabled(self):
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "未納入局部班表",
+                    "目前班表為局部單週結果，尚未包含此門診所屬週次，請先針對該週或整週期排班後再手動調整。",
+                )
+            return None
+        updated = rebuild_result_after_manual_edits(
+            state,
+            cur_res,
+            new_ca,
+            adjacent_states=self.adjacent_states,
+            target_week_keys=preserved_weeks,
+            validate_assignments=not allow_override,
+        )
+        res_saved = self.on_manual_result_updated(updated)
+        if res_saved is False:
+            return None
+        self.refresh_view()
+        return updated
+
+    def add_assistant(self, assistant_name: str, allow_override: bool = True) -> Optional[ScheduleResult]:
+        new_ca = self._current_assignments_copy()
+        cur_list = list(new_ca.get(self.clinic_id, []))
+        if assistant_name not in cur_list:
+            cur_list.append(assistant_name)
+        new_ca[self.clinic_id] = cur_list
+        return self._commit_assignments(new_ca, allow_override=allow_override)
+
+    def remove_assistant(self, assistant_name: str) -> Optional[ScheduleResult]:
+        new_ca = self._current_assignments_copy()
+        cur_list = [n for n in new_ca.get(self.clinic_id, []) if n != assistant_name]
+        new_ca[self.clinic_id] = cur_list
+        return self._commit_assignments(new_ca, allow_override=True)
+
+    def _confirm_reminders(self, action_desc: str, reminders: list[str]) -> bool:
+        if not reminders or not popups_enabled(self):
+            return True
+        ans = QtWidgets.QMessageBox.question(
+            self,
+            "系統提醒（不強制，可仍執行）",
+            f"{action_desc}\n\n系統提醒事項：\n• "
+            + "\n• ".join(reminders)
+            + "\n\n確定仍要執行此調整？",
+            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.Cancel,
+            QtWidgets.QMessageBox.StandardButton.Yes,
+        )
+        return ans == QtWidgets.QMessageBox.StandardButton.Yes
+
+    def _on_add_clicked(self, name: str, reminders: list[str]) -> None:
+        if not self._confirm_reminders(f"將「{name}」填入此診：", reminders):
+            return
+        self.add_assistant(name, allow_override=True)
+
+    def _handle_undo(self) -> None:
+        if self.on_undo is not None and self.on_undo():
+            self.refresh_view()
+
+    def _handle_open_advanced(self) -> None:
+        clinic = self.get_state().get_clinic(self.clinic_id)
+        self.accept()
+        if clinic is not None and self.on_open_advanced_editor is not None:
+            self.on_open_advanced_editor(clinic)
+
+    def refresh_view(self) -> None:
+        state = self.get_state()
+        clinic = state.get_clinic(self.clinic_id)
+        cur_res = self.get_result()
+        ca = self._current_assignments_copy()
+        assigned = list(ca.get(self.clinic_id, []))
+
+        if clinic is None:
+            self.header_lbl.setText("找不到診次資料")
+            self.cand_table.setRowCount(0)
+            return
+
+        rule = state.doctor_rules.get(clinic.doctor_code)
+        doc_disp = format_doctor_display(clinic.doctor_code, rule.name if rule else "")
+        p_zh = PERIOD_LABELS.get(clinic.period, clinic.period)
+        req_txt = format_clinic_staff_requirement(
+            clinic.min_staff, clinic.desired_staff, clinic.designated_min_count, clinic.doctor_code
+        )
+        in_coverage = (
+            cur_res is None
+            or not getattr(cur_res, "target_week_keys", None)
+            or week_key_for_date(clinic.date) in set(cur_res.target_week_keys)
+        )
+        gap = next((g for g in cur_res.gaps if g.task_id == self.clinic_id), None) if cur_res else None
+        if not in_coverage:
+            gap_txt = f"｜<span style='color:{COLORS['warning']};'>⚠ 此週尚未納入目前局部班表，請先重新排班</span>"
+        elif gap:
+            gap_txt = f"｜<span style='color:{COLORS['danger']};'>⚠ {gap.summary}</span>"
+        else:
+            gap_txt = "｜<span style='color:#065F46;'>✅ 人力足夠</span>"
+        self.header_lbl.setText(
+            f"<b>{format_short_date(clinic.date)} {p_zh}｜{doc_disp}</b>（{clinic.start_time}–{clinic.end_time}）"
+            f"｜需求：{req_txt}｜目前：{len(assigned)} 位{gap_txt}"
+        )
+
+        # Rebuild assigned pills
+        clear_layout(self.assigned_flow)
+        if not assigned:
+            empty_lbl = QtWidgets.QLabel("（目前本診尚未填入任何助理，請從下方清單點選填入）")
+            empty_lbl.setStyleSheet(f"color:{COLORS['text_muted']}; font-weight:600;")
+            self.assigned_flow.addWidget(empty_lbl)
+        else:
+            for nm in assigned:
+                ev_cur = evaluate_manual_clinic_assignment(
+                    state,
+                    self.clinic_id,
+                    nm,
+                    current_assignments=ca,
+                    adjacent_states=self.adjacent_states,
+                )
+                rem_cur = list(ev_cur["warnings"])
+                pill = QtWidgets.QFrame()
+                pill.setStyleSheet(
+                    "QFrame { background:#F8FAFC; border:1px solid #CBD5E1; border-radius:6px; }"
+                )
+                p_lay = QtWidgets.QHBoxLayout(pill)
+                p_lay.setContentsMargins(8, 3, 6, 3)
+                p_lay.setSpacing(6)
+                lbl = QtWidgets.QLabel(f"{nm}{' ⚠' if rem_cur else ''}")
+                lbl.setStyleSheet(
+                    f"font-weight:700; border:none; background:transparent; color:{'#B45309' if rem_cur else COLORS['text']};"
+                )
+                if rem_cur:
+                    lbl.setToolTip("\n".join(rem_cur))
+                p_lay.addWidget(lbl)
+                rm_btn = QtWidgets.QPushButton("✖ 移除")
+                rm_btn.setEnabled(in_coverage and not state.finalized)
+                rm_btn.setStyleSheet(
+                    "QPushButton { background:#FEE2E2; color:#B91C1C; border:1px solid #FCA5A5; font-weight:700; padding:1px 6px; border-radius:4px; }"
+                )
+                rm_btn.clicked.connect(lambda _c=False, a_nm=nm: self.remove_assistant(a_nm))
+                p_lay.addWidget(rm_btn)
+                self.assigned_flow.addWidget(pill)
+        self.assigned_flow.addStretch(1)
+
+        # Weekly summaries for delta sorting
+        wk = week_key_for_date(clinic.date)
+        cyc_weeks = weeks_in_cycle(self.cycle_idx)
+        summaries = compute_schedule_summaries(
+            state, result=cur_res, adjacent_states=self.adjacent_states, target_week_keys=cyc_weeks
+        )
+        quota_by_name = {
+            r["assistant_name"]: r
+            for r in summaries["weekly_quota_rows"]
+            if r["week_key"] == wk
+        }
+
+        slot_ok, _slot_reason = is_clinic_slot_allowed(clinic.date, clinic.period)
+        candidates: list[dict] = []
+        for a in state.active_assistants():
+            if a.name in assigned:
+                continue
+            ev = evaluate_manual_clinic_assignment(
+                state,
+                self.clinic_id,
+                a.name,
+                current_assignments=ca,
+                adjacent_states=self.adjacent_states,
+            )
+            q_row = quota_by_name.get(a.name)
+            act = int(q_row["actual_clinics"]) if q_row else 0
+            req = int(q_row["required_clinics"]) if q_row else 0
+            delta = int(q_row["delta"]) if q_row else 0
+            reminders = list(ev["warnings"])
+            is_trainee = bool(getattr(a, "is_trainee", False))
+            tier = 2 if reminders else (0 if delta < 0 else 1)
+            candidates.append({
+                "name": a.name,
+                "is_trainee": is_trainee,
+                "actual": act,
+                "required": req,
+                "delta": delta,
+                "reminders": reminders,
+                "tier": tier,
+            })
+
+        candidates.sort(key=lambda c: (c["tier"], c["delta"], c["name"]))
+
+        self.cand_table.setRowCount(len(candidates))
+        for r_i, c in enumerate(candidates):
+            nm = c["name"]
+            disp_nm = f"{nm} (見習·不計人力)" if c["is_trainee"] else nm
+            if c["delta"] < 0:
+                q_txt = f"{c['actual']} / {c['required']}（尚差 {abs(c['delta'])}）"
+            elif c["delta"] == 0:
+                q_txt = f"{c['actual']} / {c['required']}（已滿）"
+            else:
+                q_txt = f"{c['actual']} / {c['required']}（+{c['delta']}）"
+            rem_txt = "✅ 無衝突，可直接填入" if not c["reminders"] else ("⚠ " + "；".join(c["reminders"]))
+
+            for col_i, val in enumerate((disp_nm, q_txt, rem_txt)):
+                it = QtWidgets.QTableWidgetItem(val)
+                if col_i == 1:
+                    it.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                if c["tier"] == 0:
+                    it.setBackground(QtGui.QColor("#ECFDF5"))
+                elif c["reminders"]:
+                    it.setBackground(QtGui.QColor(COLORS["warning_soft"]))
+                self.cand_table.setItem(r_i, col_i, it)
+
+            add_btn = QtWidgets.QPushButton("⚠ 仍要填入" if c["reminders"] else "➕ 填入")
+            if not c["reminders"]:
+                add_btn.setObjectName("PrimaryBtn")
+            else:
+                add_btn.setStyleSheet(
+                    f"QPushButton {{ background:{COLORS['warning_soft']}; color:#92400E; border:1px solid {COLORS['warning_border']}; font-weight:700; padding:2px 8px; border-radius:4px; }}"
+                )
+            add_btn.setEnabled(in_coverage and slot_ok and not state.finalized)
+            add_btn.clicked.connect(
+                lambda _chk=False, a_nm=nm, rems=list(c["reminders"]): self._on_add_clicked(a_nm, rems)
+            )
+            self.cand_table.setCellWidget(r_i, 3, add_btn)
+
+        self.cand_table.resizeColumnsToContents()
+        undo_ok = bool(self.can_undo and self.can_undo() and not state.finalized)
+        self.btn_undo.setEnabled(undo_ok)
 
 
 class ScheduleTab(QtWidgets.QWidget):
@@ -461,6 +875,7 @@ class ScheduleTab(QtWidgets.QWidget):
         self._selected_week_key: str = ""
         self._week_btns: dict[str, QtWidgets.QPushButton] = {}
         self._summary_expanded: bool = True
+        self._manual_undo_stack: list[dict] = []
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -468,86 +883,74 @@ class ScheduleTab(QtWidgets.QWidget):
         lay.setContentsMargins(6, 4, 6, 4)
         lay.setSpacing(4)
 
-        # ---- Compact Single-Row Sub-Nav & Status Bar ----
+        # ---- Hidden Legacy Sub-Nav (週班表/依助理/異動 removed from UI; kept for test compatibility) ----
         nav = QtWidgets.QFrame()
-        nav.setObjectName("Card")
+        nav.setVisible(False)
         n_lay = QtWidgets.QHBoxLayout(nav)
-        n_lay.setContentsMargins(6, 4, 6, 4)
-        n_lay.setSpacing(5)
+        n_lay.setContentsMargins(0, 0, 0, 0)
 
         self._sub_btns: list[QtWidgets.QPushButton] = []
-        for idx, lbl in enumerate(["📅 週班表", "👩‍⚕️ 依助理", "🔄 異動"]):
+        for idx, lbl in enumerate(["週班表", "依助理", "異動"]):
             b = QtWidgets.QPushButton(lbl)
+            b.setVisible(False)
             b.clicked.connect(lambda _c=False, i=idx: self.show_subview(i))
             n_lay.addWidget(b)
             self._sub_btns.append(b)
 
-        n_lay.addStretch(1)
-
         self.mode_badge = QtWidgets.QLabel("未排班")
-        self.mode_badge.setStyleSheet(
-            f"background:#E2E8F0; color:{COLORS['text_muted']}; font-size:8.5pt; font-weight:700; padding:2px 6px; border-radius:4px;"
-        )
+        self.mode_badge.setVisible(False)
         n_lay.addWidget(self.mode_badge)
 
         self.trial_badge = QtWidgets.QLabel("試排資料")
-        self.trial_badge.setStyleSheet(
-            f"background:{COLORS['warning_soft']}; color:#92400E; font-size:8.5pt; font-weight:700; padding:2px 6px; border-radius:4px;"
-        )
         self.trial_badge.setVisible(False)
         n_lay.addWidget(self.trial_badge)
 
         self.incomplete_badge = QtWidgets.QLabel("資料未齊")
-        self.incomplete_badge.setStyleSheet(
-            f"background:{COLORS['danger_soft']}; color:#991B1B; font-size:8.5pt; font-weight:700; padding:2px 6px; border-radius:4px;"
-        )
         self.incomplete_badge.setVisible(False)
         n_lay.addWidget(self.incomplete_badge)
 
         self.counting_rules_pill = QtWidgets.QLabel("⏳ 試算口徑待確認")
-        self.counting_rules_pill.setStyleSheet(
-            f"background:{COLORS['warning_soft']}; color:#92400E; border:1px solid {COLORS['warning_border']}; "
-            "font-size:8.5pt; font-weight:600; padding:2px 6px; border-radius:4px;"
-        )
         self.counting_rules_pill.setVisible(False)
         n_lay.addWidget(self.counting_rules_pill)
 
         self.diff_pill = QtWidgets.QLabel("")
-        self.diff_pill.setStyleSheet(
-            f"background:{COLORS['purple_soft']}; color:{COLORS['purple']}; font-size:8.5pt; font-weight:700; padding:2px 6px; border-radius:4px;"
-        )
         self.diff_pill.setVisible(False)
         n_lay.addWidget(self.diff_pill)
-
-        self.btn_toggle_summary = QtWidgets.QPushButton("📊 週統計 ▾")
-        self.btn_toggle_summary.setToolTip("展開或收合下方本週／四週期摘要表")
-        self.btn_toggle_summary.clicked.connect(self._toggle_summary_drawer)
-        n_lay.addWidget(self.btn_toggle_summary)
         lay.addWidget(nav)
 
-        # ---- Slim Alert Strip (only shown on real warning: 資料未齊 / 正式失敗) ----
+        apple_tool_btn_qss = (
+            "QPushButton { background:#F5F5F7; color:#1D1D1F; border:1px solid #E5E5EA; "
+            "border-radius:7px; padding:4px 10px; font-size:8.6pt; font-weight:600; }"
+            "QPushButton:hover { background:#EBEBF0; }"
+            "QPushButton:disabled { color:#AEAEB2; background:#F9F9FB; }"
+        )
+        self.btn_undo_manual = QtWidgets.QPushButton("↩️ 復原調班")
+        self.btn_undo_manual.setToolTip("復原上一步人工填格／調班修改")
+        self.btn_undo_manual.setStyleSheet(apple_tool_btn_qss)
+        self.btn_undo_manual.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_undo_manual.setEnabled(False)
+        self.btn_undo_manual.clicked.connect(self.undo_last_manual_edit)
+
+        self.btn_toggle_summary = QtWidgets.QPushButton("📊 側欄摘要 ◂")
+        self.btn_toggle_summary.setToolTip("展開或收合右側助理補／減班摘要")
+        self.btn_toggle_summary.setStyleSheet(apple_tool_btn_qss)
+        self.btn_toggle_summary.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_toggle_summary.clicked.connect(self._toggle_summary_drawer)
+
+        # ---- Hidden Alert Strips (kept populated for assertions, visually hidden) ----
         self.notice_banner = QtWidgets.QLabel("")
         self.notice_banner.setWordWrap(True)
         self.notice_banner.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Minimum
         )
-        self.notice_banner.setStyleSheet(
-            f"background:{COLORS['danger_soft']}; color:#991B1B; border:1px solid {COLORS['danger']}; "
-            f"border-radius:4px; padding:3px 8px; font-size:8.5pt; font-weight:700;"
-        )
         self.notice_banner.setVisible(False)
         lay.addWidget(self.notice_banner)
 
-        # ---- Compact Amber Overflow / Annual-Leave Suggestion Strip ----
         self.overflow_alert_lbl = QtWidgets.QLabel("")
         self.overflow_alert_lbl.setWordWrap(True)
         self.overflow_alert_lbl.setMinimumWidth(0)
         self.overflow_alert_lbl.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Minimum
-        )
-        self.overflow_alert_lbl.setStyleSheet(
-            f"background:{COLORS['warning_soft']}; color:#92400E; border:1px solid {COLORS['warning_border']}; "
-            f"border-radius:4px; padding:3px 8px; font-size:8.4pt; font-weight:700;"
         )
         self.overflow_alert_lbl.setVisible(False)
         lay.addWidget(self.overflow_alert_lbl)
@@ -555,71 +958,87 @@ class ScheduleTab(QtWidgets.QWidget):
         self.stack = QtWidgets.QStackedWidget()
         lay.addWidget(self.stack, 1)
 
-        # ---- Subview 0: Compact At-a-Glance Mon-Sat Weekly Roster + Collapsible Summary ----
+        # ---- Subview 0: Ultra-Clean Mon-Sat Weekly Roster + Assistant Status Sidebar ----
         wk_w = QtWidgets.QWidget()
         wk_lay = QtWidgets.QVBoxLayout(wk_w)
         wk_lay.setContentsMargins(0, 0, 0, 0)
-        wk_lay.setSpacing(4)
+        wk_lay.setSpacing(5)
 
         bar = QtWidgets.QFrame()
-        bar.setObjectName("Card")
+        bar.setStyleSheet(
+            "QFrame { background:#FFFFFF; border:1px solid #E5E5EA; border-radius:10px; }"
+        )
         row_cycle = QtWidgets.QHBoxLayout(bar)
-        row_cycle.setContentsMargins(6, 3, 6, 3)
-        row_cycle.setSpacing(5)
+        row_cycle.setContentsMargins(10, 5, 10, 5)
+        row_cycle.setSpacing(6)
 
-        row_cycle.addWidget(QtWidgets.QLabel("<b>週期：</b>"))
+        cycle_lbl = QtWidgets.QLabel("週期")
+        cycle_lbl.setStyleSheet("color:#6E6E73; font-size:8.6pt; font-weight:600; border:none;")
+        row_cycle.addWidget(cycle_lbl)
         self.cycle_cb = QtWidgets.QComboBox()
-        self.cycle_cb.setMinimumWidth(165)
+        self.cycle_cb.setMinimumWidth(155)
+        self.cycle_cb.setStyleSheet(
+            "QComboBox { background:#F5F5F7; color:#1D1D1F; border:1px solid #E5E5EA; "
+            "border-radius:7px; padding:3px 8px; font-size:8.6pt; font-weight:600; }"
+        )
         self.cycle_cb.currentIndexChanged.connect(self._on_cycle_changed)
         row_cycle.addWidget(self.cycle_cb)
 
         self.wk_bar_lay = QtWidgets.QHBoxLayout()
-        self.wk_bar_lay.setSpacing(3)
+        self.wk_bar_lay.setSpacing(4)
         row_cycle.addLayout(self.wk_bar_lay)
         row_cycle.addStretch(1)
+        row_cycle.addWidget(self.btn_undo_manual)
+        row_cycle.addWidget(self.btn_toggle_summary)
 
         self.week_meta_lbl = QtWidgets.QLabel("")
         self.week_meta_lbl.setObjectName("MutedText")
         self.week_meta_lbl.setMinimumWidth(0)
+        self.week_meta_lbl.setVisible(False)
         row_cycle.addWidget(self.week_meta_lbl)
         wk_lay.addWidget(bar)
 
-        # Compact visible doctor full-name legend strip (always shows Dr.I 林依靜 etc.)
+        # Clean single-line doctor legend strip (still contains full names like Dr.I 林依靜)
         self.doctor_legend_lbl = QtWidgets.QLabel("")
-        self.doctor_legend_lbl.setWordWrap(True)
+        self.doctor_legend_lbl.setWordWrap(False)
         self.doctor_legend_lbl.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Minimum
         )
         self.doctor_legend_lbl.setStyleSheet(
-            f"background:{COLORS['surface']}; border:1px solid {COLORS['border']}; border-radius:4px; "
-            "padding:2px 8px; font-size:8.3pt;"
+            "background:#F5F5F7; border:1px solid #E5E5EA; border-radius:8px; "
+            "padding:4px 10px; font-size:8.3pt; color:#1D1D1F;"
         )
         wk_lay.addWidget(self.doctor_legend_lbl)
 
-        self.wk_splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        self.wk_splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        self.wk_splitter.setChildrenCollapsible(False)
 
         self.wk_scroll = QtWidgets.QScrollArea()
         self.wk_scroll.setWidgetResizable(True)
         self.wk_scroll.setMinimumHeight(180)
+        self.wk_scroll.setMinimumWidth(0)
+        self.wk_scroll.setStyleSheet("QScrollArea { border:1px solid #E5E5EA; border-radius:10px; background:#FFFFFF; }")
         self.wk_inner = QtWidgets.QWidget()
+        self.wk_inner.setStyleSheet("background:#FFFFFF;")
         self.wk_inner.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Minimum
         )
         self.wk_grid = QtWidgets.QGridLayout(self.wk_inner)
         self.wk_grid.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
-        self.wk_grid.setContentsMargins(1, 1, 1, 1)
-        self.wk_grid.setSpacing(2)
+        self.wk_grid.setContentsMargins(0, 0, 0, 0)
+        self.wk_grid.setSpacing(0)
         self.wk_scroll.setWidget(self.wk_inner)
         self.wk_splitter.addWidget(self.wk_scroll)
 
-        # Collapsible Bottom Summary Tabs: Weekly Per-Assistant Summary & 4-Week Cycle Summary
+        # Right Decision Helper Sidebar: Assistant Status & 4-Week Cycle Summary
         self.summary_tabs = QtWidgets.QTabWidget()
-        self.summary_tabs.setMinimumHeight(90)
+        self.summary_tabs.setMinimumHeight(110)
+        self.summary_tabs.setMinimumWidth(280)
 
         wk_sum_w = QtWidgets.QWidget()
         wk_sum_lay = QtWidgets.QVBoxLayout(wk_sum_w)
-        wk_sum_lay.setContentsMargins(2, 2, 2, 2)
-        wk_sum_lay.setSpacing(3)
+        wk_sum_lay.setContentsMargins(8, 8, 8, 8)
+        wk_sum_lay.setSpacing(6)
 
         sum_bar = QtWidgets.QHBoxLayout()
         sum_bar.setSpacing(6)
@@ -630,70 +1049,89 @@ class ScheduleTab(QtWidgets.QWidget):
         sum_bar.addWidget(self.btn_manual_fill)
 
         self.manual_shortfall_lbl = QtWidgets.QLabel("")
-        self.manual_shortfall_lbl.setStyleSheet(
-            f"background:#E2E8F0; color:{COLORS['text_muted']}; font-size:8.5pt; font-weight:700; "
-            "padding:2px 8px; border-radius:4px;"
+        self.manual_shortfall_lbl.setWordWrap(True)
+        self.manual_shortfall_lbl.setMinimumWidth(0)
+        self.manual_shortfall_lbl.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed
         )
-        sum_bar.addWidget(self.manual_shortfall_lbl)
-
-        sum_hint = QtWidgets.QLabel("💡 尚未補滿者自動排在最上方；點選或雙擊助理列手動補班，補滿後自動往下移")
-        sum_hint.setObjectName("MutedText")
-        sum_bar.addWidget(sum_hint, 1)
+        self.manual_shortfall_lbl.setStyleSheet(
+            f"background:#F2F2F7; color:{COLORS['text_muted']}; font-size:8.5pt; font-weight:700; "
+            "padding:4px 8px; border-radius:6px;"
+        )
+        sum_bar.addWidget(self.manual_shortfall_lbl, 1)
         wk_sum_lay.addLayout(sum_bar)
 
-        self.weekly_summary_table = QtWidgets.QTableWidget(0, 9)
-        self.weekly_summary_table.setHorizontalHeaderLabels([
-            "助理",
-            "實排診次",
-            "特休天數",
-            "特休折抵",
-            "國假折抵",
-            "合計",
-            "應排診次",
-            "差額",
-            "排休／狀態備註",
-        ])
-        self.weekly_summary_table.horizontalHeader().setSectionResizeMode(
-            QtWidgets.QHeaderView.ResizeMode.Stretch
+        filter_row = QtWidgets.QHBoxLayout()
+        filter_row.setSpacing(8)
+        self.chk_show_met_quota = QtWidgets.QCheckBox("顯示已滿班")
+        self.chk_show_met_quota.setChecked(False)
+        self.chk_show_met_quota.setStyleSheet("font-size:8.5pt; color:#1D1D1F; font-weight:600;")
+        self.chk_show_met_quota.toggled.connect(lambda _c: self._render_summary_tables())
+        filter_row.addWidget(self.chk_show_met_quota)
+
+        sum_hint = QtWidgets.QLabel("點列補班，排滿自動消失")
+        sum_hint.setStyleSheet("color:#6E6E73; font-size:8.2pt;")
+        filter_row.addWidget(sum_hint)
+        filter_row.addStretch(1)
+        wk_sum_lay.addLayout(filter_row)
+
+        self.weekly_all_clear_box = QtWidgets.QWidget()
+        ac_lay = QtWidgets.QVBoxLayout(self.weekly_all_clear_box)
+        ac_lay.setContentsMargins(0, 0, 0, 0)
+        ac_lay.setSpacing(0)
+        self.weekly_all_clear_lbl = QtWidgets.QLabel("✅ 本週全員皆已達法定班數，無超排")
+        self.weekly_all_clear_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.weekly_all_clear_lbl.setWordWrap(True)
+        self.weekly_all_clear_lbl.setStyleSheet(
+            "background:#ECFDF5; color:#065F46; border:1px solid #A7F3D0; "
+            "border-radius:10px; padding:24px 12px; font-size:10pt; font-weight:700;"
         )
+        self.weekly_all_clear_lbl.setVisible(False)
+        ac_lay.addWidget(self.weekly_all_clear_lbl)
+        ac_lay.addStretch(1)
+        self.weekly_all_clear_box.setVisible(False)
+        wk_sum_lay.addWidget(self.weekly_all_clear_box, 1)
+
+        self.weekly_summary_table = QtWidgets.QTableWidget(0, 5)
+        self.weekly_summary_table.setHorizontalHeaderLabels(["助理", "狀態", "實排", "法定", "差額"])
+        self.weekly_summary_table.horizontalHeader().setSectionResizeMode(
+            QtWidgets.QHeaderView.ResizeMode.Interactive
+        )
+        self.weekly_summary_table.horizontalHeader().setSectionResizeMode(
+            1, QtWidgets.QHeaderView.ResizeMode.Stretch
+        )
+        self.weekly_summary_table.horizontalHeader().setMinimumSectionSize(40)
         self.weekly_summary_table.verticalHeader().setVisible(False)
-        self.weekly_summary_table.verticalHeader().setDefaultSectionSize(22)
+        self.weekly_summary_table.verticalHeader().setDefaultSectionSize(28)
         self.weekly_summary_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
         self.weekly_summary_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.weekly_summary_table.cellDoubleClicked.connect(lambda row, _col: self._open_manual_fill_for_row(row))
-        wk_sum_lay.addWidget(self.weekly_summary_table)
-        self.summary_tabs.addTab(wk_sum_w, "📊 本週助理診次摘要")
+        wk_sum_lay.addWidget(self.weekly_summary_table, 1)
+        self.summary_tabs.addTab(wk_sum_w, "📊 本週助理狀態")
 
         cyc_sum_w = QtWidgets.QWidget()
         cyc_sum_lay = QtWidgets.QVBoxLayout(cyc_sum_w)
-        cyc_sum_lay.setContentsMargins(2, 2, 2, 2)
-        self.cycle_summary_table = QtWidgets.QTableWidget(0, 10)
-        self.cycle_summary_table.setHorizontalHeaderLabels([
-            "助理",
-            "四週週期",
-            "涵蓋週數",
-            "實排診次",
-            "特休天數",
-            "特休折抵",
-            "國假折抵",
-            "合計",
-            "應排診次",
-            "差額／摘要",
-        ])
+        cyc_sum_lay.setContentsMargins(8, 8, 8, 8)
+        self.cycle_summary_table = QtWidgets.QTableWidget(0, 5)
+        self.cycle_summary_table.setHorizontalHeaderLabels(["助理", "四週狀態", "實排", "法定", "差額"])
         self.cycle_summary_table.horizontalHeader().setSectionResizeMode(
-            QtWidgets.QHeaderView.ResizeMode.Stretch
+            QtWidgets.QHeaderView.ResizeMode.Interactive
         )
+        self.cycle_summary_table.horizontalHeader().setSectionResizeMode(
+            1, QtWidgets.QHeaderView.ResizeMode.Stretch
+        )
+        self.cycle_summary_table.horizontalHeader().setMinimumSectionSize(40)
         self.cycle_summary_table.verticalHeader().setVisible(False)
-        self.cycle_summary_table.verticalHeader().setDefaultSectionSize(22)
+        self.cycle_summary_table.verticalHeader().setDefaultSectionSize(28)
         self.cycle_summary_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
         self.cycle_summary_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
-        cyc_sum_lay.addWidget(self.cycle_summary_table)
-        self.summary_tabs.addTab(cyc_sum_w, "📈 四週週期彙總（與 Excel 一致）")
+        cyc_sum_lay.addWidget(self.cycle_summary_table, 1)
+        self.summary_tabs.addTab(cyc_sum_w, "📈 四週週期彙總")
 
         self.wk_splitter.addWidget(self.summary_tabs)
-        self.wk_splitter.setStretchFactor(0, 3)
-        self.wk_splitter.setStretchFactor(1, 2)
-        self.wk_splitter.setSizes([410, 250])
+        self.wk_splitter.setStretchFactor(0, 7)
+        self.wk_splitter.setStretchFactor(1, 4)
+        self.wk_splitter.setSizes([860, 420])
         wk_lay.addWidget(self.wk_splitter, 1)
         self.stack.addWidget(wk_w)
 
@@ -794,7 +1232,23 @@ class ScheduleTab(QtWidgets.QWidget):
     def _toggle_summary_drawer(self) -> None:
         self._summary_expanded = not self._summary_expanded
         self.summary_tabs.setVisible(self._summary_expanded)
-        self.btn_toggle_summary.setText("📊 週統計 ▾" if self._summary_expanded else "📊 週統計 ▸")
+        self.btn_toggle_summary.setText("📊 側欄摘要 ◂" if self._summary_expanded else "📊 側欄摘要 ▸")
+
+    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
+        super().resizeEvent(event)
+        want_ori = (
+            QtCore.Qt.Orientation.Vertical
+            if self.width() < 1100
+            else QtCore.Qt.Orientation.Horizontal
+        )
+        if self.wk_splitter.orientation() != want_ori:
+            self.wk_splitter.setOrientation(want_ori)
+            if want_ori == QtCore.Qt.Orientation.Horizontal:
+                self.summary_tabs.setMinimumWidth(280)
+                self.wk_splitter.setSizes([max(520, int(self.width() * 0.66)), max(290, int(self.width() * 0.34))])
+            else:
+                self.summary_tabs.setMinimumWidth(0)
+                self.wk_splitter.setSizes([380, 230])
 
     # ------------------------------------------------------------------
     # Public Navigation API
@@ -802,9 +1256,17 @@ class ScheduleTab(QtWidgets.QWidget):
     def show_subview(self, index: int) -> None:
         self.stack.setCurrentIndex(index)
         for i, btn in enumerate(self._sub_btns):
-            btn.setObjectName("PrimaryBtn" if i == index else "")
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+            if i == index:
+                btn.setStyleSheet(
+                    "QPushButton { background:#FFFFFF; color:#1D1D1F; border:1px solid #E5E5EA; "
+                    "border-radius:6px; padding:4px 12px; font-size:8.8pt; font-weight:700; }"
+                )
+            else:
+                btn.setStyleSheet(
+                    "QPushButton { background:transparent; color:#6E6E73; border:none; "
+                    "border-radius:6px; padding:4px 12px; font-size:8.8pt; font-weight:600; }"
+                    "QPushButton:hover { color:#1D1D1F; }"
+                )
         self.btn_toggle_summary.setVisible(index == 0)
 
     def current_week_key(self) -> str:
@@ -932,9 +1394,9 @@ class ScheduleTab(QtWidgets.QWidget):
         for idx, wk in enumerate(cyc_weeks, start=1):
             ok, _missing = is_week_data_complete(state, wk)
             locked = is_week_locked(state, wk)
-            prefix = "🔒" if locked else ""
-            suffix = "" if ok else "⚠"
-            btn = QtWidgets.QPushButton(f"{prefix}{_format_short_week_btn(wk, idx)}{suffix}")
+            prefix = "🔒 " if locked else ""
+            btn = QtWidgets.QPushButton(f"{prefix}{_format_short_week_btn(wk, idx)}")
+            btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
             btn.setToolTip(
                 format_week_label(wk)
                 + ("｜已鎖定排休" if locked else "｜排休未鎖定")
@@ -974,9 +1436,17 @@ class ScheduleTab(QtWidgets.QWidget):
 
     def _update_week_btn_styles(self) -> None:
         for wk, btn in self._week_btns.items():
-            btn.setObjectName("PrimaryBtn" if wk == self._selected_week_key else "")
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+            if wk == self._selected_week_key:
+                btn.setStyleSheet(
+                    "QPushButton { background:#007AFF; color:#FFFFFF; border:1px solid #007AFF; "
+                    "border-radius:7px; padding:4px 10px; font-size:8.6pt; font-weight:700; }"
+                )
+            else:
+                btn.setStyleSheet(
+                    "QPushButton { background:#F5F5F7; color:#1D1D1F; border:1px solid #E5E5EA; "
+                    "border-radius:7px; padding:4px 10px; font-size:8.6pt; font-weight:600; }"
+                    "QPushButton:hover { background:#EBEBF0; }"
+                )
 
     # ------------------------------------------------------------------
     # Refresh Entrypoint
@@ -1057,16 +1527,17 @@ class ScheduleTab(QtWidgets.QWidget):
                 f"background:{COLORS['primary_soft']}; color:{COLORS['primary']}; font-size:8.5pt; font-weight:700; padding:2px 6px; border-radius:4px;"
             )
 
-        self.trial_badge.setVisible(bool(state.is_demo_data or state.is_trial_demo_data))
+        self.mode_badge.setVisible(False)
+        self.trial_badge.setVisible(False)
 
         has_pending, pending_tip = _describe_pending_counting_rules(state)
-        self.counting_rules_pill.setVisible(has_pending)
+        self.counting_rules_pill.setVisible(False)
         self.counting_rules_pill.setToolTip(pending_tip)
 
         critical_notices: list[str] = []
         if wk:
             ok, missing_dates = is_week_data_complete(state, wk)
-            self.incomplete_badge.setVisible(not ok)
+            self.incomplete_badge.setVisible(False)
             if not ok:
                 md_str = "、".join(_format_md(d) for d in missing_dates)
                 self.incomplete_badge.setText(f"⚠ 資料未齊(缺{len(missing_dates)}日)")
@@ -1076,9 +1547,11 @@ class ScheduleTab(QtWidgets.QWidget):
             self.week_meta_lbl.setText(
                 f"🔒 週日整天・週六晚診固定休｜{'🔒排休已鎖定' if locked else '🔓排休未鎖定'}｜點卡片可編輯"
             )
+            self.week_meta_lbl.setVisible(False)
         else:
             self.incomplete_badge.setVisible(False)
             self.week_meta_lbl.setText("")
+            self.week_meta_lbl.setVisible(False)
 
         if result is not None and not result.formal_passed and (
             result.solve_mode in ("formal", "diagnostic")
@@ -1088,9 +1561,10 @@ class ScheduleTab(QtWidgets.QWidget):
 
         if critical_notices:
             self.notice_banner.setText(" ｜ ".join(critical_notices))
-            self.notice_banner.setVisible(True)
         else:
-            self.notice_banner.setVisible(False)
+            self.notice_banner.setText("")
+        self.notice_banner.setVisible(False)
+        self.diff_pill.setVisible(False)
 
         ov_alerts = list(getattr(result, "weekly_overflow_alerts", None) or []) if result is not None else []
         if ov_alerts:
@@ -1143,7 +1617,7 @@ class ScheduleTab(QtWidgets.QWidget):
             self.overflow_alert_lbl.setToolTip(
                 f"{rebuilt_notice}\n請至「📅 醫師／排假月曆」安排助理特休。"
             )
-            self.overflow_alert_lbl.setVisible(True)
+            self.overflow_alert_lbl.setVisible(False)
         else:
             self.overflow_alert_lbl.setVisible(False)
 
@@ -1196,10 +1670,10 @@ class ScheduleTab(QtWidgets.QWidget):
 
         # ---- Row 0: Landscape Headers — 時段 | 週一..週六 (left -> right) ----
         corner = QtWidgets.QLabel("時段")
-        corner.setFixedSize(56, 30)
+        corner.setFixedSize(56, 32)
         corner.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         corner.setStyleSheet(
-            "background:#E2E8F0; color:#0F172A; font-size:8.8pt; font-weight:700; padding:2px; border:1px solid #94A3B8;"
+            "background:#F5F5F7; color:#1D1D1F; font-size:8.8pt; font-weight:700; padding:2px; border:1px solid #E5E5EA;"
         )
         self.wk_grid.addWidget(corner, 0, 0)
         self.wk_grid.setColumnStretch(0, 0)
@@ -1212,16 +1686,16 @@ class ScheduleTab(QtWidgets.QWidget):
             is_hol = date_str in holiday_set
 
             hdr_cell = QtWidgets.QFrame()
-            hdr_cell.setFixedHeight(30)
-            hdr_bg = "#FFF7ED" if is_hol else ("#FEF3C7" if d_status == "unprovided" else "#E2E8F0")
-            hdr_cell.setStyleSheet(f"QFrame {{ background:{hdr_bg}; border:1px solid #94A3B8; }}")
+            hdr_cell.setFixedHeight(32)
+            hdr_bg = "#FFF7ED" if is_hol else ("#FEF3C7" if d_status == "unprovided" else "#F5F5F7")
+            hdr_cell.setStyleSheet(f"QFrame {{ background:{hdr_bg}; border:1px solid #E5E5EA; }}")
             hl_lay = QtWidgets.QHBoxLayout(hdr_cell)
             hl_lay.setContentsMargins(4, 3, 4, 3)
             hl_lay.setSpacing(4)
             hl_lay.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
 
             d_lbl = QtWidgets.QLabel(f"<b>週{weekday_zh_for_date(date_str)} {_format_md(date_str)}</b>")
-            d_lbl.setStyleSheet("color:#0F172A; font-size:8.8pt; border:none; background:transparent;")
+            d_lbl.setStyleSheet("color:#1D1D1F; font-size:8.8pt; border:none; background:transparent;")
             hl_lay.addWidget(d_lbl)
             if is_hol:
                 hol_name = state.holiday_dates.get(date_str, "國假")
@@ -1245,20 +1719,20 @@ class ScheduleTab(QtWidgets.QWidget):
 
         # ---- Rows 1..3: 早班 (AM) / 午班 (PM) / 晚班 (EVE) top -> bottom ----
         period_meta = {
-            "AM": ("☀\n早班", "#FEF9C3", "#854D0E"),
-            "PM": ("☀\n午班", "#FFEDD5", "#9A3412"),
-            "EVE": ("🌙\n晚班", "#EDE9FE", "#5B21B6"),
+            "AM": ("☀\n早班", "#FEFCE8", "#854D0E"),
+            "PM": ("☀\n午班", "#FFF7ED", "#9A3412"),
+            "EVE": ("🌙\n晚班", "#F5F3FF", "#5B21B6"),
         }
 
         for r_idx, period in enumerate(PERIODS, start=1):
-            p_txt, p_bg, p_fg = period_meta.get(period, (PERIOD_LABELS.get(period, period), "#F1F5F9", "#0F172A"))
+            p_txt, p_bg, p_fg = period_meta.get(period, (PERIOD_LABELS.get(period, period), "#F5F5F7", "#1D1D1F"))
             p_cell = QtWidgets.QLabel(p_txt)
             p_cell.setFixedWidth(56)
             p_cell.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
             p_cell.setSizePolicy(QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Minimum)
             p_cell.setStyleSheet(
                 f"background:{p_bg}; color:{p_fg}; font-size:8.8pt; font-weight:700; "
-                "padding:4px 2px; border:1px solid #94A3B8;"
+                "padding:4px 2px; border:1px solid #E5E5EA;"
             )
             self.wk_grid.addWidget(p_cell, r_idx, 0)
             self.wk_grid.setRowStretch(r_idx, 0)
@@ -1267,11 +1741,11 @@ class ScheduleTab(QtWidgets.QWidget):
                 d_status = day_statuses[date_str]
                 slot = QtWidgets.QFrame()
                 slot.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Minimum)
-                slot.setStyleSheet(f"QFrame {{ background:{COLORS['surface']}; border:1px solid {COLORS['border']}; }}")
+                slot.setStyleSheet("QFrame { background:#FFFFFF; border:1px solid #E5E5EA; }")
                 sl = QtWidgets.QVBoxLayout(slot)
                 sl.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
-                sl.setContentsMargins(3, 3, 3, 3)
-                sl.setSpacing(3)
+                sl.setContentsMargins(5, 5, 5, 5)
+                sl.setSpacing(5)
                 sl.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
 
                 slot_ok, slot_reason = is_clinic_slot_allowed(date_str, period)
@@ -1281,12 +1755,12 @@ class ScheduleTab(QtWidgets.QWidget):
                 )
 
                 if not slot_ok:
-                    slot.setStyleSheet("QFrame { background:#F1F5F9; border:1px solid #CBD5E1; }")
+                    slot.setStyleSheet("QFrame { background:#F5F5F7; border:1px solid #E5E5EA; }")
                     slot.setToolTip(slot_reason)
                     locked_lbl = QtWidgets.QLabel("🔒 固定休診")
                     locked_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
                     locked_lbl.setStyleSheet(
-                        "color:#64748B; font-size:8.5pt; font-weight:700; padding:6px 4px; border:none;"
+                        "color:#8E8E93; font-size:8.5pt; font-weight:600; padding:6px 4px; border:none;"
                     )
                     sl.addWidget(locked_lbl)
                 elif d_status == "unprovided":
@@ -1294,28 +1768,26 @@ class ScheduleTab(QtWidgets.QWidget):
                     pend.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
                     pend.setStyleSheet(
                         f"color:#92400E; background:{COLORS['warning_soft']}; font-size:8.5pt; font-weight:700; "
-                        "padding:6px 4px; border-radius:3px; border:none;"
+                        "padding:6px 4px; border-radius:6px; border:none;"
                     )
                     sl.addWidget(pend)
                 elif not day_p:
                     closed_lbl = QtWidgets.QLabel("/")
                     closed_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-                    closed_lbl.setStyleSheet("color:#CBD5E1; font-size:11pt; font-weight:700; padding:6px; border:none;")
+                    closed_lbl.setStyleSheet("color:#D1D1D6; font-size:11pt; font-weight:700; padding:6px; border:none;")
                     sl.addWidget(closed_lbl)
                 else:
                     for cl in day_p:
                         doc_rule = state.doctor_rules.get(cl.doctor_code)
                         st = get_doctor_style(cl.doctor_code, doc_rule.color if doc_rule else None)
                         has_gap = cl.id in gap_map
-                        bg = COLORS["danger_soft"] if has_gap else st["bg"]
-                        bdr = COLORS["danger"] if has_gap else st["border"]
+                        is_ik_shared = bool(getattr(cl, "ik_shared", False))
+                        bg = "#FFF1F2" if has_gap else st["bg"]
+                        bdr = "#FDA4AF" if has_gap else ("#C4B5FD" if is_ik_shared else st["border"])
 
                         card = _ClickableCard()
                         card.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Minimum)
                         card.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-                        card.setStyleSheet(
-                            f"QFrame {{ background:{bg}; border:1px solid {bdr}; border-radius:3px; }}"
-                        )
 
                         assigned = result.clinic_assignments.get(cl.id, []) if result else []
                         lock_set = set(cl.locked_assistants)
@@ -1335,53 +1807,105 @@ class ScheduleTab(QtWidgets.QWidget):
                         )
                         special_t = _is_special_start_time(cl, state)
                         time_tag = f" <b style='color:#B45309; background:#FEF3C7;'>{cl.start_time}</b>" if special_t else ""
-                        hl_tag = "🔥" if cl.is_high_load else ""
 
                         g_rec = gap_map.get(cl.id)
-                        gap_html = (
-                            f"<br><b style='color:{COLORS['danger']};'>⚠{g_rec.summary}</b>"
-                            if g_rec is not None
-                            else ""
-                        )
-
-                        card.setToolTip(
-                            f"{doc_full}｜{cl.start_time}–{cl.end_time}｜{req_txt}\n"
-                            f"已排：{staff_txt}"
-                            + (f"\n缺口：{g_rec.summary}（{g_rec.reason}）" if g_rec else "")
-                            + "\n（點擊可編輯時間、人力與鎖定人員）"
-                        )
-
-                        c_lay = QtWidgets.QVBoxLayout(card)
-                        c_lay.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
-                        c_lay.setContentsMargins(5, 3, 5, 3)
-                        c_lay.setSpacing(1)
-
-                        use_two_lines = (len(names) >= 3) or (special_t and len(names) >= 2)
-                        sep = "<br>" if use_two_lines else " "
-                        base_min_h = 40 if use_two_lines else 24
                         if g_rec is not None:
-                            base_min_h += 16
-                        card.setMinimumHeight(base_min_h)
+                            missing = int(getattr(g_rec, "missing_count", 0) or 0)
+                            gap_msg = f"⚠ 缺 {missing} 位助理 · 點此補人" if missing > 0 else "⚠ 缺助理 · 點此補人"
+                            gap_html = f"<br><b style='color:#DC2626;'>{gap_msg}</b>"
+                        else:
+                            gap_html = ""
 
-                        line_lbl = QtWidgets.QLabel(
-                            f"<b style='color:{st['fg']};'>{doc_short}</b>{time_tag}{hl_tag}{sep}"
-                            f"<span style='color:{COLORS['text']};'>{staff_txt}</span>{gap_html}"
+                        tip_prefix = (
+                            "Dr.I 林依靜（前半）＋ Dr.K 郭俊良（後半）｜I+K 共用診（只算 1 診，同一組助理）"
+                            if is_ik_shared
+                            else f"{doc_full}｜{cl.start_time}–{cl.end_time}｜{req_txt}"
                         )
-                        line_lbl.setWordWrap(True)
-                        line_lbl.setSizePolicy(
-                            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Minimum
+                        card.setToolTip(
+                            tip_prefix
+                            + (f"｜{cl.start_time}–{cl.end_time}｜{req_txt}" if is_ik_shared else "")
+                            + ("｜高負荷診次" if cl.is_high_load else "")
+                            + f"\n已排：{staff_txt}"
+                            + (f"\n缺口：{g_rec.summary}（{g_rec.reason}）" if g_rec else "")
+                            + ("\n（點擊可直接人工填入／移除人員，亦可切換進階編輯）" if result else "\n（點擊可編輯時間、人力與鎖定人員）")
                         )
-                        line_lbl.setStyleSheet("border:none; background:transparent; font-size:8.4pt;")
-                        c_lay.addWidget(line_lbl)
+
+                        if is_ik_shared:
+                            card.setStyleSheet(
+                                f"_ClickableCard {{ background:#FFFFFF; border:1px solid {bdr}; border-radius:8px; }}"
+                            )
+                            c_lay = QtWidgets.QVBoxLayout(card)
+                            c_lay.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
+                            c_lay.setContentsMargins(0, 0, 0, 0)
+                            c_lay.setSpacing(0)
+
+                            top_band = QtWidgets.QFrame()
+                            top_band.setStyleSheet(
+                                "QFrame { background:#F3E8FF; border:none; border-bottom:1px solid #E9D5FF; "
+                                "border-top-left-radius:7px; border-top-right-radius:7px; }"
+                            )
+                            tb_lay = QtWidgets.QVBoxLayout(top_band)
+                            tb_lay.setContentsMargins(7, 4, 7, 4)
+                            tb_lay.setSpacing(0)
+                            top_lbl = QtWidgets.QLabel(
+                                "<b style='color:#6B21A8;'>Dr.I</b> "
+                                "<span style='color:#7E22CE; font-size:7.8pt;'>前半 · I+K 共用診</span>"
+                            )
+                            top_lbl.setStyleSheet("border:none; background:transparent; font-size:8.5pt;")
+                            tb_lay.addWidget(top_lbl)
+                            c_lay.addWidget(top_band)
+
+                            bot_band = QtWidgets.QFrame()
+                            bot_bg = "#FFF1F2" if has_gap else "#DCFCE7"
+                            bot_band.setStyleSheet(
+                                f"QFrame {{ background:{bot_bg}; border:none; "
+                                "border-bottom-left-radius:7px; border-bottom-right-radius:7px; }}"
+                            )
+                            bb_lay = QtWidgets.QVBoxLayout(bot_band)
+                            bb_lay.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
+                            bb_lay.setContentsMargins(7, 5, 7, 6)
+                            bb_lay.setSpacing(0)
+                            line_lbl = QtWidgets.QLabel(
+                                f"<div style='line-height:1.25;'><b style='color:#166534;'>{doc_short}</b>{time_tag}<br>"
+                                f"<span style='color:#1D1D1F;'>{staff_txt}</span>{gap_html}</div>"
+                            )
+                            line_lbl.setWordWrap(True)
+                            line_lbl.setSizePolicy(
+                                QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.MinimumExpanding
+                            )
+                            line_lbl.setStyleSheet("border:none; background:transparent; font-size:8.8pt;")
+                            bb_lay.addWidget(line_lbl)
+                            c_lay.addWidget(bot_band)
+                            card.setMinimumHeight(max(58, top_band.sizeHint().height() + line_lbl.sizeHint().height() + 14))
+                        else:
+                            card.setStyleSheet(
+                                f"QFrame {{ background:{bg}; border:1px solid {bdr}; border-radius:8px; }}"
+                            )
+                            c_lay = QtWidgets.QVBoxLayout(card)
+                            c_lay.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
+                            c_lay.setContentsMargins(7, 6, 7, 7)
+                            c_lay.setSpacing(2)
+
+                            use_two_lines = (len(names) >= 3) or (special_t and len(names) >= 2)
+                            sep = "<br>" if use_two_lines else " "
+                            base_min_h = 44 if use_two_lines else 28
+                            if g_rec is not None:
+                                base_min_h += 18
+
+                            line_lbl = QtWidgets.QLabel(
+                                f"<div style='line-height:1.25;'><b style='color:{st['fg']};'>{doc_short}</b>{time_tag}{sep}"
+                                f"<span style='color:#1D1D1F;'>{staff_txt}</span>{gap_html}</div>"
+                            )
+                            line_lbl.setWordWrap(True)
+                            line_lbl.setSizePolicy(
+                                QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.MinimumExpanding
+                            )
+                            line_lbl.setStyleSheet("border:none; background:transparent; font-size:8.8pt;")
+                            c_lay.addWidget(line_lbl)
+                            card.setMinimumHeight(max(base_min_h, line_lbl.sizeHint().height() + 14))
 
                         card.clicked.connect(lambda clinic=cl: self._open_clinic_editor(clinic))
                         sl.addWidget(card)
-
-                # Blank paper write-in footer reserved for non-chairside staff (active duty scheduling retired)
-                if d_status != "unprovided" and day_p:
-                    rl = QtWidgets.QLabel(f"{ROLE_TYPE_LABELS['duty']}：")
-                    rl.setStyleSheet(f"font-size:7.6pt; color:{COLORS['text_muted']}; border:none;")
-                    sl.addWidget(rl)
 
                 self.wk_grid.addWidget(slot, r_idx, col_i)
 
@@ -1422,6 +1946,10 @@ class ScheduleTab(QtWidgets.QWidget):
             r for r in summaries["weekly_quota_rows"] if r.get("week_key") in solved_wk_set
         ]
 
+        has_incumbent = result is not None and bool(getattr(result, "has_incumbent", True))
+        wk_data_complete = bool(weekly_rows) and all(bool(r.get("data_complete")) for r in weekly_rows)
+        wk_in_scope = result is not None and wk in solved_wk_set
+
         if hasattr(self, "manual_shortfall_lbl"):
             if result is None:
                 self.manual_shortfall_lbl.setText("尚未排班")
@@ -1429,8 +1957,13 @@ class ScheduleTab(QtWidgets.QWidget):
                     f"background:#E2E8F0; color:{COLORS['text_muted']}; font-size:8.5pt; font-weight:700; "
                     "padding:2px 8px; border-radius:4px;"
                 )
+            elif not has_incumbent:
+                self.manual_shortfall_lbl.setText("⛔ 本週無可行解")
+                self.manual_shortfall_lbl.setStyleSheet(
+                    f"background:{COLORS['danger_soft']}; color:{COLORS['danger']}; font-size:8.5pt; font-weight:700; "
+                    "padding:2px 8px; border-radius:4px;"
+                )
             else:
-                wk_in_scope = wk in solved_wk_set
                 wk_sf_clinics, wk_sf_rows = (
                     compute_shortfall_totals(weekly_rows) if wk_in_scope else (0, 0)
                 )
@@ -1447,6 +1980,16 @@ class ScheduleTab(QtWidgets.QWidget):
                     self.manual_shortfall_lbl.setStyleSheet(
                         f"background:{COLORS['danger_soft']}; color:{COLORS['danger']}; font-size:8.5pt; font-weight:700; "
                         "padding:2px 8px; border-radius:4px;"
+                    )
+                elif not wk_in_scope:
+                    self.manual_shortfall_lbl.setText("✅ 週差額：0 班｜本週未納入本次部分求解")
+                    self.manual_shortfall_lbl.setStyleSheet(
+                        "background:#F2F2F7; color:#6E6E73; font-size:8.5pt; font-weight:700; padding:2px 8px; border-radius:4px;"
+                    )
+                elif not wk_data_complete:
+                    self.manual_shortfall_lbl.setText("✅ 週差額：0 班｜本週資料未齊")
+                    self.manual_shortfall_lbl.setStyleSheet(
+                        f"background:{COLORS['warning_soft']}; color:#B45309; font-size:8.5pt; font-weight:700; padding:2px 8px; border-radius:4px;"
                     )
                 else:
                     self.manual_shortfall_lbl.setText("✅ 週差額：0 班（全員已補滿）")
@@ -1466,16 +2009,67 @@ class ScheduleTab(QtWidgets.QWidget):
                 return True
             return bool(r.get("data_complete") and not p11 and (int(r.get("shortfall", 0)) > 0 or int(r.get("delta", 0)) < 0))
 
-        weekly_rows.sort(
-            key=lambda r: (
-                0 if _wk_needs_fill(r) else 1,
-                -int(r.get("shortfall", 0)) if _wk_needs_fill(r) else (0 if int(r.get("delta", 0)) == 0 else 1),
-                r["assistant_name"],
+        def _wk_over_quota(r: dict) -> bool:
+            return bool(
+                wk_in_solve_scope
+                and r.get("data_complete")
+                and int(r.get("delta", 0)) > 0
+                and not _wk_needs_fill(r)
             )
-        )
 
-        self.weekly_summary_table.setRowCount(len(weekly_rows))
-        for r_i, row in enumerate(weekly_rows):
+        def _wk_sort_key(r: dict) -> tuple[int, int, str]:
+            d = int(r.get("delta", 0))
+            if _wk_needs_fill(r) or (wk_in_solve_scope and d < 0):
+                short_amt = max(int(r.get("shortfall", 0)), abs(d) if d < 0 else 0)
+                return (0, -short_amt, r["assistant_name"])
+            if _wk_over_quota(r):
+                return (1, -d, r["assistant_name"])
+            return (2, 0, r["assistant_name"])
+
+        weekly_rows.sort(key=_wk_sort_key)
+
+        if result is not None and not self.chk_show_met_quota.isChecked():
+            display_rows = [
+                r
+                for r in weekly_rows
+                if _wk_needs_fill(r)
+                or (wk_in_solve_scope and r.get("data_complete") and int(r.get("delta", 0)) != 0)
+            ]
+        else:
+            display_rows = weekly_rows
+
+        show_empty_state = result is not None and len(display_rows) == 0
+        if show_empty_state:
+            if not has_incumbent:
+                self.weekly_all_clear_lbl.setText("⛔ 本週無可行解（請點右上「⚙️ 設定 → 🚨 缺口與診斷協調」）")
+                self.weekly_all_clear_lbl.setStyleSheet(
+                    "background:#FFF1F2; color:#DC2626; border:1px solid #FDA4AF; "
+                    "border-radius:10px; padding:22px 12px; font-size:9.5pt; font-weight:700;"
+                )
+            elif not wk_in_scope:
+                self.weekly_all_clear_lbl.setText("ℹ️ 本週未納入本次部分求解")
+                self.weekly_all_clear_lbl.setStyleSheet(
+                    "background:#F2F2F7; color:#6E6E73; border:1px solid #E5E5EA; "
+                    "border-radius:10px; padding:22px 12px; font-size:9.5pt; font-weight:700;"
+                )
+            elif not wk_data_complete:
+                self.weekly_all_clear_lbl.setText("⚠ 本週醫師門診資料尚未齊全")
+                self.weekly_all_clear_lbl.setStyleSheet(
+                    "background:#FFF7ED; color:#B45309; border:1px solid #FDBA74; "
+                    "border-radius:10px; padding:22px 12px; font-size:9.5pt; font-weight:700;"
+                )
+            else:
+                self.weekly_all_clear_lbl.setText("✅ 本週全員皆已達法定班數，無超排")
+                self.weekly_all_clear_lbl.setStyleSheet(
+                    "background:#ECFDF5; color:#065F46; border:1px solid #A7F3D0; "
+                    "border-radius:10px; padding:22px 12px; font-size:9.5pt; font-weight:700;"
+                )
+        self.weekly_all_clear_box.setVisible(show_empty_state)
+        self.weekly_all_clear_lbl.setVisible(show_empty_state)
+        self.weekly_summary_table.setVisible(not show_empty_state)
+
+        self.weekly_summary_table.setRowCount(len(display_rows))
+        for r_i, row in enumerate(display_rows):
             res_row = res_wk_map.get((row["assistant_name"], row["week_key"])) or {}
             is_proviso_11 = bool(res_row.get("proviso_11_applied", row.get("proviso_11_applied", False)))
             sched_str = (
@@ -1484,56 +2078,75 @@ class ScheduleTab(QtWidgets.QWidget):
                 else ("整週特休" if row.get("is_full_week_annual_leave") else "未選排休")
             )
             delta_val = int(row["delta"])
-            note_parts = [f"排休:{sched_str}"]
+
+            row_bg: Optional[str] = None
+            status_fg: Optional[str] = None
+            status_bold = False
             if not row["data_complete"]:
-                note_parts.append("資料未齊")
+                status_txt = "資料未齊"
             elif not wk_in_solve_scope:
-                note_parts.append("未納入本次部分求解")
+                status_txt = "未納入本次求解"
             elif row.get("negative_target"):
-                note_parts.append("資料待確認(<0)")
+                status_txt = "法定待確認"
+                row_bg = "#FFF1F2"
+                status_fg = "#DC2626"
+                status_bold = True
             elif is_proviso_11:
-                note_parts.append(str(res_row.get("summary_text") or "人力過多 11 診但書（四週平衡）"))
-            elif row["shortfall"] > 0:
-                note_parts.append(row["summary_text"])
+                status_txt = "11 診但書（四週平衡）"
+                row_bg = "#E0F2FE"
+                status_fg = "#0369A1"
+            elif delta_val < 0:
+                status_txt = f"未滿法定班數（尚差 {abs(delta_val)} 診）"
+                row_bg = "#FFF1F2"
+                status_fg = "#DC2626"
+                status_bold = True
+            elif delta_val > 0 and result is not None:
+                status_txt = f"⚠ 超排 +{delta_val} 診"
+                row_bg = "#FFF7ED"
+                status_fg = "#B45309"
+                status_bold = True
             elif row.get("is_full_week_annual_leave"):
-                note_parts.append("整週特休 0 診")
+                status_txt = "整週特休"
+                if result is not None:
+                    status_fg = "#16A34A"
             elif result is not None and delta_val == 0:
-                note_parts.append("✅ 已補滿" if result.solve_mode == "manual" else "✅ 已滿班")
-            elif result is not None and delta_val > 0:
-                note_parts.append(f"✅ 已加派 +{delta_val} 診")
+                status_txt = "✓ 已達法定班數"
+                status_fg = "#16A34A"
+            else:
+                status_txt = f"法定 {row['required_clinics']} 診"
 
             delta_str = f"+{delta_val}" if delta_val > 0 else str(delta_val)
+            tip_txt = (
+                f"排休：{sched_str}｜特休 {row['annual_leave_days']} 天（折 {row['annual_credit']} 診）"
+                f"｜國假折 {row['holiday_credit']} 診｜合計 {row['total_counted']} 診"
+            )
             vals = [
                 row["assistant_name"],
+                status_txt,
                 str(row["actual_clinics"]),
-                str(row["annual_leave_days"]),
-                str(row["annual_credit"]),
-                str(row["holiday_credit"]),
-                str(row["total_counted"]),
                 str(row["required_clinics"]),
                 delta_str,
-                " ｜ ".join(note_parts),
             ]
             for c_i, val in enumerate(vals):
                 it = QtWidgets.QTableWidgetItem(val)
-                if c_i < 8:
+                it.setToolTip(tip_txt)
+                if c_i != 1:
                     it.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-                if is_proviso_11:
-                    it.setBackground(QtGui.QColor("#E0F2FE"))
-                    if c_i in (7, 8):
-                        it.setForeground(QtGui.QColor("#0369A1"))
-                elif wk_in_solve_scope and (row.get("negative_target") or (row["data_complete"] and delta_val < 0)):
-                    it.setBackground(QtGui.QColor(COLORS["danger_soft"]))
-                    if c_i in (7, 8):
-                        it.setForeground(QtGui.QColor(COLORS["danger"]))
-                elif wk_in_solve_scope and row["data_complete"] and delta_val > 0 and result is not None:
-                    it.setBackground(QtGui.QColor("#ECFDF5"))
-                    if c_i in (7, 8):
-                        it.setForeground(QtGui.QColor("#065F46"))
-                elif wk_in_solve_scope and row["data_complete"] and delta_val == 0 and result is not None:
-                    if c_i in (7, 8):
-                        it.setForeground(QtGui.QColor(COLORS["success"]))
+                else:
+                    it.setTextAlignment(
+                        QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter
+                    )
+                if row_bg:
+                    it.setBackground(QtGui.QColor(row_bg))
+                if c_i in (1, 4) and status_fg:
+                    it.setForeground(QtGui.QColor(status_fg))
+                    if status_bold:
+                        f = it.font()
+                        f.setBold(True)
+                        it.setFont(f)
                 self.weekly_summary_table.setItem(r_i, c_i, it)
+        self.weekly_summary_table.resizeColumnsToContents()
+        self.weekly_summary_table.setColumnWidth(0, max(68, self.weekly_summary_table.columnWidth(0) + 8))
 
         cycle_rows.sort(
             key=lambda r: (
@@ -1546,45 +2159,137 @@ class ScheduleTab(QtWidgets.QWidget):
         self.cycle_summary_table.setRowCount(len(cycle_rows))
         for r_i, row in enumerate(cycle_rows):
             res_crow = res_cyc_map.get((row["assistant_name"], row["cycle_index"])) or {}
-            c_lbl = f"第 {row['cycle_index']} 週期 ({_format_md(row['cycle_start'])}–{_format_md(row['cycle_end'])})"
-            wks_lbl = f"{row['complete_weeks']}/{row['weeks_in_scope']} 完整"
             delta_val = int(row["delta"])
-            cyc_summary_txt = str(res_crow.get("summary_text") or row["summary_text"])
-            delta_str = f"{'+' if delta_val > 0 else ''}{delta_val}（{cyc_summary_txt}）"
+            cyc_row_bg: Optional[str] = None
+            cyc_fg: Optional[str] = None
+            cyc_bold = False
+            if not row["all_data_complete"]:
+                cyc_status_txt = f"資料未齊（{row['complete_weeks']}/{row['weeks_in_scope']}週）"
+            elif delta_val < 0:
+                cyc_status_txt = f"未滿法定班數（尚差 {abs(delta_val)} 診）"
+                cyc_row_bg = "#FFF1F2"
+                cyc_fg = "#DC2626"
+                cyc_bold = True
+            elif delta_val > 0 and result is not None:
+                cyc_status_txt = f"⚠ 超排 +{delta_val} 診"
+                cyc_row_bg = "#FFF7ED"
+                cyc_fg = "#B45309"
+                cyc_bold = True
+            elif result is not None and delta_val == 0:
+                cyc_status_txt = "✓ 已達法定班數"
+                cyc_fg = "#16A34A"
+            else:
+                cyc_status_txt = str(res_crow.get("summary_text") or row["summary_text"])
+
+            delta_str = f"+{delta_val}" if delta_val > 0 else str(delta_val)
+            cyc_tip = (
+                f"第 {row['cycle_index']} 週期 ({_format_md(row['cycle_start'])}–{_format_md(row['cycle_end'])})｜"
+                f"{row['complete_weeks']}/{row['weeks_in_scope']} 週完整｜"
+                f"特休 {row['annual_leave_days']} 天（折 {row['annual_credit']} 診）｜"
+                f"國假折 {row['holiday_credit']} 診｜合計 {row['total_counted']} 診"
+            )
             vals = [
                 row["assistant_name"],
-                c_lbl,
-                wks_lbl,
+                cyc_status_txt,
                 str(row["actual_clinics"]),
-                str(row["annual_leave_days"]),
-                str(row["annual_credit"]),
-                str(row["holiday_credit"]),
-                str(row["total_counted"]),
                 str(row["required_clinics"]),
                 delta_str,
             ]
             for c_i, val in enumerate(vals):
                 it = QtWidgets.QTableWidgetItem(val)
-                if c_i < 9:
+                it.setToolTip(cyc_tip)
+                if c_i != 1:
                     it.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-                if row["all_data_complete"] and delta_val < 0:
-                    it.setBackground(QtGui.QColor(COLORS["danger_soft"]))
-                elif row["all_data_complete"] and delta_val > 0 and result is not None:
-                    it.setBackground(QtGui.QColor("#ECFDF5"))
+                else:
+                    it.setTextAlignment(
+                        QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter
+                    )
+                if cyc_row_bg:
+                    it.setBackground(QtGui.QColor(cyc_row_bg))
+                if c_i in (1, 4) and cyc_fg:
+                    it.setForeground(QtGui.QColor(cyc_fg))
+                    if cyc_bold:
+                        f = it.font()
+                        f.setBold(True)
+                        it.setFont(f)
                 self.cycle_summary_table.setItem(r_i, c_i, it)
+        self.cycle_summary_table.resizeColumnsToContents()
+        self.cycle_summary_table.setColumnWidth(0, max(68, self.cycle_summary_table.columnWidth(0) + 8))
 
     def _open_clinic_editor(self, clinic: ClinicSession) -> None:
+        state = self.get_state()
+        result = self.get_result()
+        if result is not None and getattr(result, "has_incumbent", True) and not state.finalized:
+            self.open_clinic_cell_editor(clinic.id, show_modal=True)
+            return
+        self._open_advanced_clinic_editor(clinic)
+
+    def _open_advanced_clinic_editor(self, clinic: ClinicSession) -> None:
         ClinicEditorDialog(self, self.get_state(), self.get_result(), self.on_state_changed, clinic=clinic).exec()
 
-    def _on_manual_result_updated(self, new_result: ScheduleResult) -> bool:
+    def open_clinic_cell_editor(
+        self,
+        clinic_id: str,
+        show_modal: bool = True,
+    ) -> Optional[ManualClinicCellEditorDialog]:
+        state = self.get_state()
+        if state.finalized:
+            show_finalized_locked_info(self, "月份已定案鎖死", "本月班表已定案鎖死，無法人工調班。")
+            return None
+        dlg = ManualClinicCellEditorDialog(
+            parent=self,
+            get_state=self.get_state,
+            get_result=self.get_result,
+            clinic_id=clinic_id,
+            cycle_idx=self._selected_cycle,
+            adjacent_states=self._adjacent_states(),
+            on_manual_result_updated=self._on_manual_result_updated,
+            on_open_advanced_editor=self._open_advanced_clinic_editor,
+            on_undo=self.undo_last_manual_edit,
+            can_undo=lambda: bool(self._manual_undo_stack),
+        )
+        if show_modal:
+            dlg.exec()
+        return dlg
+
+    def clear_manual_undo_stack(self) -> None:
+        self._manual_undo_stack.clear()
+        self._update_undo_button()
+
+    def _update_undo_button(self) -> None:
+        if hasattr(self, "btn_undo_manual"):
+            state = self.get_state()
+            self.btn_undo_manual.setEnabled(bool(self._manual_undo_stack) and not state.finalized)
+
+    def undo_last_manual_edit(self) -> bool:
+        state = self.get_state()
+        if state.finalized or not self._manual_undo_stack:
+            return False
+        prev_dict = self._manual_undo_stack.pop()
+        prev_res = ScheduleResult.from_dict(prev_dict)
+        ok = self._on_manual_result_updated(prev_res, record_undo=False)
+        if not ok:
+            self._manual_undo_stack.append(prev_dict)
+        self._update_undo_button()
+        return ok
+
+    def _on_manual_result_updated(self, new_result: ScheduleResult, *, record_undo: bool = True) -> bool:
+        prev_snapshot = self.get_result().to_dict() if (record_undo and self.get_result() is not None) else None
+        ok = True
         if self.on_manual_result_updated is not None:
             res = self.on_manual_result_updated(new_result)
-            return True if res is None else bool(res)
-        win = self.window()
-        if hasattr(win, "apply_manual_result"):
-            res = win.apply_manual_result(new_result)
-            return True if res is None else bool(res)
-        return True
+            ok = True if res is None else bool(res)
+        else:
+            win = self.window()
+            if hasattr(win, "apply_manual_result"):
+                res = win.apply_manual_result(new_result)
+                ok = True if res is None else bool(res)
+        if ok and prev_snapshot is not None:
+            self._manual_undo_stack.append(prev_snapshot)
+            if len(self._manual_undo_stack) > 20:
+                self._manual_undo_stack.pop(0)
+        self._update_undo_button()
+        return ok
 
     def open_manual_fill_dialog(
         self,
@@ -1629,7 +2334,7 @@ class ScheduleTab(QtWidgets.QWidget):
             return
         # Default to first row with negative delta (short of target), else first row
         for r_i in range(self.weekly_summary_table.rowCount()):
-            d_it = self.weekly_summary_table.item(r_i, 7)
+            d_it = self.weekly_summary_table.item(r_i, 4)
             if d_it is not None:
                 try:
                     if int(d_it.text().replace("+", "").strip()) < 0:
@@ -1818,7 +2523,7 @@ class ScheduleTab(QtWidgets.QWidget):
             return
 
         self.diff_pill.setText(diff.summary_text)
-        self.diff_pill.setVisible(True)
+        self.diff_pill.setVisible(False)
         self.diff_summary_lbl.setText(f"🔄 {diff.summary_text}")
         self.diff_table.setRowCount(len(diff.affected_clinics))
         for r, entry in enumerate(diff.affected_clinics):

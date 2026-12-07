@@ -367,6 +367,9 @@ def _write_weekly_paper_sheet(
                         cb.alignment = Alignment(horizontal="center", vertical="center")
                     else:
                         cell_lines: list[str] = []
+                        is_ik = bool(doc_info.get("ik_shared"))
+                        if is_ik:
+                            cell_lines.append("Dr.I／Dr.K 共用")
                         if doc_info["time_hint"]:
                             cell_lines.append(doc_info["time_hint"])
                         if doc_info.get("display_assistants"):
@@ -379,7 +382,11 @@ def _write_weekly_paper_sheet(
                             cell_lines.append(f"[{doc_info['gap_text']}]")
                         cb.value = "\n".join(cell_lines)
                         cb.font = PAPER_CELL_GAP_FONT if doc_info["has_gap"] else PAPER_CELL_FONT
-                        cb.fill = ALERT_FILL if doc_info["has_gap"] else WHITE_FILL
+                        cb.fill = (
+                            ALERT_FILL
+                            if doc_info["has_gap"]
+                            else (PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid") if is_ik else WHITE_FILL)
+                        )
                         cb.alignment = Alignment(horizontal="center", vertical="top", wrap_text=True)
                         max_staff_lines = max(max_staff_lines, len(cell_lines))
 

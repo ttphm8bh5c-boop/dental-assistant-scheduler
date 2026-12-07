@@ -47,6 +47,7 @@ from dental_scheduler.models import (
     intervals_overlap,
     is_assistant_off_on_date,
     is_assistant_week_no_off,
+    is_capped_upper_bound_assistant,
     is_clinic_slot_allowed,
     is_week_data_complete,
     is_week_locked,
@@ -903,7 +904,8 @@ def _evaluate_task_for_assistant(
     is_hol_week = quota.has_national_holiday
     bonus = 2 if getattr(quota, "no_off_override", False) else 0
     ceiling_w_cap = (
-        (HARD_HOLIDAY_WEEKLY_CLINIC_CAP if is_hol_week else HARD_WEEKLY_CLINIC_CAP) + bonus
+        (max(0, HARD_WEEKLY_CLINIC_CAP - quota.holiday_credit) if is_hol_week else HARD_WEEKLY_CLINIC_CAP)
+        + bonus
     )
 
     over_day_min = max(0, new_day_min - max_day_min)
@@ -1511,6 +1513,7 @@ def _build_base_model(
     shortfall_vars: dict[tuple[str, str], cp_model.IntVar] = {}
     over_quota_vars: dict[tuple[str, str], cp_model.IntVar] = {}
     proviso_drop_vars: dict[tuple[str, str], cp_model.IntVar] = {}
+    upper_cap_shortfall_vars: dict[tuple[str, str], cp_model.IntVar] = {}
     no_off_extra_vars: dict[tuple[str, str], cp_model.IntVar] = {}
     single_clinic_day_vars: list[cp_model.IntVar] = []
     single_clinic_day_vars_by_asst_wk: dict[tuple[str, str], list[cp_model.IntVar]] = {}
@@ -1521,6 +1524,7 @@ def _build_base_model(
     full_day_vars_by_asst_wk: dict[tuple[str, str], list[cp_model.IntVar]] = {}
     full_day_var_by_asst_date: dict[tuple[str, str], cp_model.IntVar] = {}
     consec_full_vars: list[Any] = []
+    hard_consec_full_vars: list[Any] = []
     full_to_am_vars: list[Any] = []
     full_to_work_vars: list[Any] = []
     ext_full_days_by_asst_wk: dict[tuple[str, str], int] = {}
@@ -1528,7 +1532,7 @@ def _build_base_model(
     excess_full_weight_by_asst_wk: dict[tuple[str, str], int] = {}
     day_worked_var_by_asst_date: dict[tuple[str, str], cp_model.IntVar] = {}
     unmet_avail_day_conflicts: list[LockConflict] = []
-    proviso_enabled = bool(state.counting_rules.get("allow_surplus_11_proviso", False))
+    proviso_enabled = bool(state.counting_rules.get("allow_surplus_11_proviso", True))
     severe_surplus_weeks: set[str] = set()
     if solve_mode == "formal" and proviso_enabled:
         wk_metrics = _compute_week_supply_metrics(
@@ -1549,6 +1553,16 @@ def _build_base_model(
     for a in active_assts:
         a_tasks = eligible_tasks_by_asst[a.name]
         max_day_min = int(round(state.effective_daily_max_hours(a) * 60))
+        merged_sched_offs = set(a.scheduled_off_dates)
+        for adj in (adjacent_states or []):
+            adj_a = adj.assistants.get(a.name)
+            if adj_a is not None:
+                merged_sched_offs.update(adj_a.scheduled_off_dates)
+        two_off_weeks = {
+            wk
+            for wk in all_sun_sat_weeks
+            if len(merged_sched_offs & set(week_workdates_mon_sat(wk))) >= 2
+        }
         by_date: dict[str, list[_Task]] = {}
         for t in a_tasks:
             by_date.setdefault(t.date, []).append(t)
@@ -1984,15 +1998,20 @@ def _build_base_model(
 
                 is_full_next = cand_full_dates.get(d_next)
                 if is_full_next is not None:
+                    cf_var: Any | None = None
                     if isinstance(is_full_d, int):
                         if not isinstance(is_full_next, int):
-                            consec_full_vars.append(is_full_next)
+                            cf_var = is_full_next
                     elif isinstance(is_full_next, int):
-                        consec_full_vars.append(is_full_d)
+                        cf_var = is_full_d
                     else:
                         v_cf = model.NewBoolVar(f"cfull_{a.name}_{d_str}")
                         model.Add(v_cf >= is_full_d + is_full_next - 1)
-                        consec_full_vars.append(v_cf)
+                        cf_var = v_cf
+                    if cf_var is not None:
+                        consec_full_vars.append(cf_var)
+                        if d_wk not in two_off_weeks:
+                            hard_consec_full_vars.append(cf_var)
 
             # LP-tight pigeonhole cut: Mon-Fri full days followed by Tue-Sat work >= #(Mon-Fri full) + #(Tue-Sat worked) - 5
             for d_wk, mf_fulls in mon_fri_full_by_wk.items():
@@ -2072,7 +2091,7 @@ def _build_base_model(
                                                 break
                                     if can_work_two:
                                         break
-                            if can_work_two or solve_mode == "formal":
+                            if can_work_two:
                                 model.Add(sum(day_clinic_vars) >= 1)
                         else:
                             unmet_avail_day_conflicts.append(
@@ -2140,7 +2159,13 @@ def _build_base_model(
                 if solve_mode == "formal":
                     if wk in target_week_set and quota.data_complete:
                         if quota.negative_target:
-                            model.Add(total_week_expr == -1)  # raw_target < 0 -> 資料待確認，不可通過正式求解
+                            model.Add(total_week_expr == 0)  # raw_target < 0 -> 數學例外歸 0 不排診，跳人工確認提示
+                        elif is_capped_upper_bound_assistant(a):
+                            model.Add(total_week_expr <= quota.required_clinics)
+                            if quota.required_clinics > 0:
+                                u_sf = model.NewIntVar(0, quota.required_clinics, f"ucap_sf_{a.name}_{wk}")
+                                model.Add(u_sf >= quota.required_clinics - total_week_expr)
+                                upper_cap_shortfall_vars[(a.name, wk)] = u_sf
                         elif quota.no_off_override:
                             model.Add(total_week_expr >= quota.required_clinics)
                             model.Add(total_week_expr <= quota.required_clinics + 2)
@@ -2282,7 +2307,7 @@ def _build_base_model(
             model.Add(assigned_expr >= remaining_min).OnlyEnforceIf(comp)
 
     # A feasible incumbent must satisfy these rules at every optimization stage.
-    for violation in (*split_am_eve_vars, *consec_full_vars):
+    for violation in (*split_am_eve_vars, *hard_consec_full_vars):
         model.Add(violation == 0)
     for a_name, wk, d_str, v in single_clinic_day_entries:
         if (a_name, wk) not in relax_single_day_keys and (a_name, d_str) not in relax_single_day_dates:
@@ -2301,6 +2326,7 @@ def _build_base_model(
         "shortfall_vars": shortfall_vars,
         "over_quota_vars": over_quota_vars,
         "proviso_drop_vars": proviso_drop_vars,
+        "upper_cap_shortfall_vars": upper_cap_shortfall_vars,
         "no_off_extra_vars": no_off_extra_vars,
         "severe_surplus_weeks": severe_surplus_weeks,
         "single_clinic_day_vars": single_clinic_day_vars,
@@ -2391,7 +2417,7 @@ def _build_weekly_and_cycle_summaries(
     ext_tasks_by_asst_date = _collect_external_tasks_by_asst_date(state, adjacent_states)
     ext_loads = _compute_sun_sat_external_loads(state, adjacent_states)
     active_assts = [a for a in state.active_assistants() if not a.is_trainee]
-    proviso_enabled = bool(state.counting_rules.get("allow_surplus_11_proviso", False))
+    proviso_enabled = bool(state.counting_rules.get("allow_surplus_11_proviso", True))
     wk_metrics = _compute_week_supply_metrics(state, resolved_weeks, adjacent_states=adjacent_states)
     severe_surplus_weeks = {wk for wk, m in wk_metrics.items() if m["is_severe_surplus"]}
 
@@ -2441,16 +2467,23 @@ def _build_weekly_and_cycle_summaries(
                 and _is_proviso_11_eligible_quota(quota)
                 and delta == -1
             )
+            upper_cap_applied = bool(
+                is_capped_upper_bound_assistant(asst)
+                and quota.data_complete
+                and 0 <= actual_clinics < quota.required_clinics
+            )
             shortfall = (
                 0
-                if proviso_11_applied
+                if (proviso_11_applied or upper_cap_applied)
                 else (max(0, quota.required_clinics - actual_clinics) if quota.data_complete else 0)
             )
 
             if not quota.data_complete:
                 summary_text = f"資料未齊（目前實排 {actual_clinics}／參考目標 {quota.required_clinics}）"
             elif quota.negative_target:
-                summary_text = f"資料待確認（折抵後目標 {quota.raw_target} < 0，實排 {actual_clinics}）"
+                summary_text = f"數學例外歸 0（折抵後目標 {quota.raw_target} < 0，實排 {actual_clinics}，請人工確認）"
+            elif upper_cap_applied:
+                summary_text = f"週上限 {quota.required_clinics}、實排 {actual_clinics}（依可排日上限放行）"
             elif proviso_11_applied:
                 summary_text = (
                     f"應排 {quota.required_clinics}、實排 {actual_clinics}"
@@ -2502,6 +2535,7 @@ def _build_weekly_and_cycle_summaries(
                 "delta": delta,
                 "shortfall": shortfall,
                 "proviso_11_applied": proviso_11_applied,
+                "upper_cap_applied": upper_cap_applied,
                 "data_complete": quota.data_complete,
                 "missing_dates": list(quota.missing_dates),
                 "is_locked": quota.is_locked,
@@ -2672,15 +2706,8 @@ def _is_severe_surplus_week(
     cancelled_clinic_count: int,
     unfillable_clinics: int,
 ) -> bool:
-    """Return True iff `wk` qualifies as a severe-surplus week eligible for the 11-clinic proviso."""
-    if total_required_clinics <= total_desired_slots:
-        return False
-    surplus = total_required_clinics - total_desired_slots
-    return (
-        surplus > active_clinic_count
-        or (cancelled_clinic_count > 0 and surplus >= 6)
-        or unfillable_clinics > 0
-    )
+    """Return True iff `wk` has surplus/unfillable supply where 11-clinic fallback is allowed."""
+    return (total_required_clinics > total_desired_slots) or (unfillable_clinics > 0)
 
 
 def _compute_week_supply_metrics(
@@ -3610,19 +3637,23 @@ def rebuild_result_after_manual_edits(
         for t in tasks
         if t.task_type == "clinic"
     }
+    slot_violations: list[str] = []
+    clinic_by_id = {c.id: c for c in state.clinics}
+    for tid, names in (new_clinic_assignments or {}).items():
+        if not names:
+            continue
+        cl_obj = clinic_by_id.get(tid)
+        if cl_obj is not None:
+            slot_ok, slot_reason = is_clinic_slot_allowed(cl_obj.date, cl_obj.period)
+            if not slot_ok:
+                slot_violations.append(
+                    f"{cl_obj.date} {PERIOD_LABELS.get(cl_obj.period, cl_obj.period)}：{slot_reason}"
+                )
+    if slot_violations:
+        raise ValueError("手動指派違反診所固定休診規則：\n" + "\n".join(slot_violations[:6]))
+
     if validate_assignments:
         violations: list[str] = []
-        clinic_by_id = {c.id: c for c in state.clinics}
-        for tid, names in (new_clinic_assignments or {}).items():
-            if not names:
-                continue
-            cl_obj = clinic_by_id.get(tid)
-            if cl_obj is not None:
-                slot_ok, slot_reason = is_clinic_slot_allowed(cl_obj.date, cl_obj.period)
-                if not slot_ok:
-                    violations.append(
-                        f"{cl_obj.date} {PERIOD_LABELS.get(cl_obj.period, cl_obj.period)}：{slot_reason}"
-                    )
         for t in tasks:
             if t.task_type != "clinic":
                 continue
@@ -3823,10 +3854,10 @@ def solve_schedule(
                 and len(conflicts) == 0
                 and all(
                     r["data_complete"]
-                    and not r["negative_target"]
                     and (
                     r["delta"] == 0
                     or (r.get("proviso_11_applied") and r["delta"] == -1)
+                    or (r.get("upper_cap_applied") and 0 <= r["actual_clinics"] <= r["required_clinics"])
                     or (r.get("no_off_override") and 0 <= r["delta"] <= 2)
                 )
                     for r in weekly_rows
@@ -4152,6 +4183,7 @@ def solve_schedule(
     s1b_best_headcount = 0
     s1b_best_reg_headcount = 0
     s1b_best_p11 = 0
+    s1b_best_ucap_sf = 0
     s1b_best_singles = 0
     s1b_best_consec_full = 0
     s1b_best_splits = 0
@@ -4219,6 +4251,8 @@ def solve_schedule(
                     terms.append(1_000_000 * var)
             for p11 in c1b["proviso_drop_vars"].values():
                 terms.append(3_000_000 * p11)
+            for u_sf in c1b["upper_cap_shortfall_vars"].values():
+                terms.append(3_500_000 * u_sf)
             for v in c1b["single_clinic_day_vars"]:
                 terms.append(200_000 * v)
             for v in c1b["consec_full_vars"]:
@@ -4273,7 +4307,7 @@ def solve_schedule(
         if status1b == cp_model.OPTIMAL:
             s1b_pinned = True
             s1b_pin_zero_handoff = bool(try_zero_handoff and ctx1b.get("handoff_1630_break_vars"))
-            s1b_pin_headcount = not bool(ctx1b["proviso_drop_vars"])
+            s1b_pin_headcount = not bool(ctx1b["proviso_drop_vars"] or ctx1b["upper_cap_shortfall_vars"])
             s1b_best_short = (
                 sum(int(solver1b.Value(v)) for v in ctx1b["short_min"].values())
                 + sum(int(solver1b.Value(v)) for v in ctx1b["short_indep"].values())
@@ -4300,6 +4334,7 @@ def solve_schedule(
                 for var in a_vars
             )
             s1b_best_p11 = sum(int(solver1b.Value(p)) for p in ctx1b["proviso_drop_vars"].values())
+            s1b_best_ucap_sf = sum(int(solver1b.Value(u)) for u in ctx1b["upper_cap_shortfall_vars"].values())
             s1b_best_singles = sum(int(solver1b.Value(v)) for v in ctx1b["single_clinic_day_vars"])
             s1b_best_consec_full = sum(int(solver1b.Value(v)) for v in ctx1b["consec_full_vars"])
             s1b_best_splits = sum(int(solver1b.Value(v)) for v in ctx1b["split_am_eve_vars"])
@@ -4453,6 +4488,12 @@ def solve_schedule(
                         m2.Add(p11 == 0)
                 else:
                     m2.Add(sum(ctx2["proviso_drop_vars"].values()) <= s1b_best_p11)
+            if ctx2["upper_cap_shortfall_vars"]:
+                if s1b_best_ucap_sf == 0:
+                    for u_sf in ctx2["upper_cap_shortfall_vars"].values():
+                        m2.Add(u_sf == 0)
+                else:
+                    m2.Add(sum(ctx2["upper_cap_shortfall_vars"].values()) <= s1b_best_ucap_sf)
         if ctx2["single_clinic_day_vars"]:
             if s1b_best_singles == 0:
                 for v in ctx2["single_clinic_day_vars"]:
@@ -4502,6 +4543,9 @@ def solve_schedule(
                 obj_terms.append(1_000_000 * var)
 
     # 2a) Surplus-11 proviso drop penalty (+2,000,000 net above minimal headcount, strictly above max 6*200,000 single-day & ov1+ov2+ov3=70,000) + 4-week 48-clinic cycle balance
+    for u_sf in ctx2["upper_cap_shortfall_vars"].values():
+        obj_terms.append(3_500_000 * u_sf)
+
     proviso_drop_vars = ctx2["proviso_drop_vars"]
     if proviso_drop_vars:
         for p11 in proviso_drop_vars.values():
@@ -4894,10 +4938,10 @@ def solve_schedule(
             and len(shortfall_rows) == 0
             and all(
                 r["data_complete"]
-                and not r["negative_target"]
                 and (
                     r["delta"] == 0
                     or (r.get("proviso_11_applied") and r["delta"] == -1)
+                    or (r.get("upper_cap_applied") and 0 <= r["actual_clinics"] <= r["required_clinics"])
                     or (r.get("no_off_override") and 0 <= r["delta"] <= 2)
                 )
                 for r in weekly_rows
@@ -5345,11 +5389,11 @@ def _compute_clinic_headroom_summary(
     weekly_vol_need = 0
     for wk, s_cnt in slots_by_wk.items():
         w_min = min_by_wk.get(wk, 0)
-        has_hol = any(d in hol_set for d in week_dates_sun_sat(wk))
+        hol_cnt = sum(1 for d in week_dates_sun_sat(wk) if d in hol_set)
         w_div = max(
             1,
-            min(HARD_HOLIDAY_WEEKLY_CLINIC_CAP, state.holiday_weekly_clinic_cap)
-            if has_hol
+            min(max(0, HARD_WEEKLY_CLINIC_CAP - 2 * hol_cnt), int(state.holiday_weekly_clinic_cap))
+            if hol_cnt > 0
             else HARD_WEEKLY_CLINIC_CAP,
         )
         need_c = (s_cnt + w_div - 1) // w_div

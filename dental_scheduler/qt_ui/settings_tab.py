@@ -111,7 +111,7 @@ class SettingsTab(QtWidgets.QWidget):
                     QtWidgets.QMessageBox.warning(
                         self,
                         "儲存密碼失敗",
-                        f"寫入 Leader 密碼失敗，已還原原密碼：{exc}",
+                        f"寫入老闆密碼失敗，已還原原密碼：{exc}",
                     )
                 return False
         return True
@@ -329,7 +329,7 @@ class SettingsTab(QtWidgets.QWidget):
         bar.addWidget(add_btn)
         bar.addWidget(edit_btn)
         bar.addWidget(tog_btn)
-        self.btn_leader_pin = QtWidgets.QPushButton("🔑 Leader 密碼")
+        self.btn_leader_pin = QtWidgets.QPushButton("🔑 老闆密碼")
         self.btn_leader_pin.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.btn_leader_pin.clicked.connect(self._open_leader_pin_dialog)
         bar.addWidget(self.btn_leader_pin)
@@ -670,18 +670,18 @@ class SettingsTab(QtWidgets.QWidget):
     def _open_leader_pin_dialog(self) -> None:
         state = self.get_state()
         if state.finalized:
-            show_finalized_locked_info(self, "已定案鎖死", "本月班表已定案鎖死，無法修改 Leader 密碼。")
+            show_finalized_locked_info(self, "已定案鎖死", "本月班表已定案鎖死，無法修改老闆密碼。")
             return
         dlg = QtWidgets.QDialog(self)
-        dlg.setWindowTitle("修改排班 Leader 密碼（6 位數字）")
+        dlg.setWindowTitle("修改老闆密碼（8 位數字）")
         dlg.resize(360, 170)
         lay = QtWidgets.QVBoxLayout(dlg)
         form = QtWidgets.QFormLayout()
         pin_ed = QtWidgets.QLineEdit(getattr(state, "leader_pin", DEFAULT_LEADER_PIN))
         pin_ed.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
-        pin_ed.setMaxLength(6)
-        pin_ed.setValidator(QtGui.QRegularExpressionValidator(QtCore.QRegularExpression(r"^\d{0,6}$")))
-        pin_ed.setPlaceholderText("請輸入 6 位數字（預設 000000）")
+        pin_ed.setMaxLength(8)
+        pin_ed.setValidator(QtGui.QRegularExpressionValidator(QtCore.QRegularExpression(r"^\d{0,8}$")))
+        pin_ed.setPlaceholderText("請輸入 8 位數字（預設 00000000）")
         pin_row = QtWidgets.QHBoxLayout()
         pin_row.setContentsMargins(0, 0, 0, 0)
         pin_row.setSpacing(6)
@@ -696,7 +696,7 @@ class SettingsTab(QtWidgets.QWidget):
         pin_reset_btn.clicked.connect(lambda: pin_ed.setText(DEFAULT_LEADER_PIN))
         pin_row.addWidget(pin_reveal_cb)
         pin_row.addWidget(pin_reset_btn)
-        form.addRow("Leader 6 位數密碼：", pin_row)
+        form.addRow("老闆 8 位數密碼：", pin_row)
         lay.addLayout(form)
 
         btns = QtWidgets.QHBoxLayout()
@@ -709,11 +709,11 @@ class SettingsTab(QtWidgets.QWidget):
         def save_leader_pin() -> None:
             cur_state = self.get_state()
             if cur_state is not state or cur_state.finalized:
-                show_finalized_locked_info(self, "已定案鎖死", "本月班表已定案鎖死，無法修改 Leader 密碼。")
+                show_finalized_locked_info(self, "已定案鎖死", "本月班表已定案鎖死，無法修改老闆密碼。")
                 dlg.reject()
                 return
             try:
-                new_pin = validate_pin(pin_ed.text().strip(), 6, "Leader 密碼")
+                new_pin = validate_pin(pin_ed.text().strip(), 8, "老闆密碼")
             except ValueError as exc:
                 if popups_enabled(self):
                     QtWidgets.QMessageBox.warning(dlg, "密碼格式不符", str(exc))
@@ -725,7 +725,7 @@ class SettingsTab(QtWidgets.QWidget):
             dlg.accept()
             self.on_state_changed(False)
             if popups_enabled(self):
-                QtWidgets.QMessageBox.information(self, "已儲存", "已更新排班 Leader 6 位數密碼。")
+                QtWidgets.QMessageBox.information(self, "已儲存", "已更新老闆 8 位數密碼。")
 
         ok.clicked.connect(save_leader_pin)
         btns.addWidget(cancel)
@@ -757,7 +757,7 @@ class SettingsTab(QtWidgets.QWidget):
         cr_lay.setSpacing(8)
 
         cr_note = QtWidgets.QLabel(
-            "以下項目為目前試算口徑，正式班表定案前請由 Maggie 或 leader 確認。變更後請點「💾 儲存計次規則」並重新排班。"
+            "以下項目為目前試算口徑，正式班表定案前請由 Maggie 或老闆確認。變更後請點「💾 儲存計次規則」並重新排班。"
         )
         cr_note.setWordWrap(True)
         cr_note.setStyleSheet(
@@ -804,14 +804,14 @@ class SettingsTab(QtWidgets.QWidget):
         pv_lay = QtWidgets.QHBoxLayout(proviso_box)
         pv_lay.setContentsMargins(8, 5, 8, 5)
         pv_lay.setSpacing(6)
-        pv_badge = QtWidgets.QLabel("預設關閉")
+        pv_badge = QtWidgets.QLabel("預設開啟")
         pv_badge.setStyleSheet(
-            "background:#E2E8F0; color:#475569; font-size:8pt; font-weight:700; padding:1px 6px; border-radius:3px; border:none;"
+            "background:#DBEAFE; color:#1D4ED8; font-size:8pt; font-weight:700; padding:1px 6px; border-radius:3px; border:none;"
         )
         self.chk_allow_surplus_11 = QtWidgets.QCheckBox(
-            "人力過多週允許排 11 診但書（預設關閉：嚴格維持每週 12 診，可排日人力過剩時改由系統逐日提醒助理排特休）"
+            "人力過多週允許排 11 診放行（預設開啟：若人力過剩無法排滿 12 診，改排 11 診並提示放行，由人工微調）"
         )
-        self.chk_allow_surplus_11.setChecked(False)
+        self.chk_allow_surplus_11.setChecked(True)
         self.chk_allow_surplus_11.setStyleSheet("color:#334155; font-weight:600; border:none; background:transparent;")
         self.chk_allow_surplus_11.toggled.connect(self._on_surplus_11_toggled)
         pv_lay.addWidget(pv_badge)
@@ -829,7 +829,7 @@ class SettingsTab(QtWidgets.QWidget):
         r_hol_pol = QtWidgets.QHBoxLayout()
         self.badge_hol_pol = QtWidgets.QLabel("待確認")
         self.chk_holiday_policy_confirmed = QtWidgets.QCheckBox(
-            "國定假日當天開診／休診原則，以及國定假日與排休／特休同日之登記方式（交由 leader 確認）"
+            "國定假日當天開診／休診原則，以及國定假日與排休／特休同日之登記方式（由老闆確認）"
         )
         self.chk_holiday_policy_confirmed.toggled.connect(self._update_counting_badges)
         r_hol_pol.addWidget(self.badge_hol_pol)
@@ -839,7 +839,7 @@ class SettingsTab(QtWidgets.QWidget):
         r_ww_pol = QtWidgets.QHBoxLayout()
         self.badge_ww_pol = QtWidgets.QLabel("待確認")
         self.chk_whole_week_leave_confirmed = QtWidgets.QCheckBox(
-            "整週請假（例：週一～週六 6 天全請特休應排 0 診）或特殊出勤條件之例外處理（交由 leader 確認）"
+            "整週請假（例：週一～週六 6 天全請特休應排 0 診）或特殊出勤條件之例外處理（由老闆確認）"
         )
         self.chk_whole_week_leave_confirmed.toggled.connect(self._update_counting_badges)
         r_ww_pol.addWidget(self.badge_ww_pol)
@@ -857,12 +857,12 @@ class SettingsTab(QtWidgets.QWidget):
         lay.addWidget(cr_grp)
 
         # ---- Section B: National Holiday Management ----
-        hol_grp = QtWidgets.QGroupBox("🎌 國定假日管理（每週折抵 2 診，同週多國假上限僅折抵一次）")
+        hol_grp = QtWidgets.QGroupBox("🎌 國定假日管理（該週每一個國定假日皆累計減排 2 診）")
         hg_outer = QtWidgets.QVBoxLayout(hol_grp)
         hg_outer.setSpacing(6)
         hol_rule_lbl = QtWidgets.QLabel(
-            "規則說明：由 leader 標記國定假日後，該週（週日～週六）所有助理各折抵 2 診；"
-            "同一週若有多個國定假日仍只折抵一次（上限 2 診）。當日是否開診或休診依診所行事曆設定。"
+            "規則說明：由老闆標記國定假日後，該週每一個國定假日皆累計減排 2 診（例如同週 2 個國假減排 4 診）。"
+            "當日是否開診或休診依診所行事曆設定。"
         )
         hol_rule_lbl.setWordWrap(True)
         hol_rule_lbl.setObjectName("MutedText")
@@ -899,7 +899,7 @@ class SettingsTab(QtWidgets.QWidget):
         if state.finalized:
             self.chk_allow_surplus_11.blockSignals(True)
             self.chk_allow_surplus_11.setChecked(
-                bool((state.counting_rules or {}).get("allow_surplus_11_proviso", False))
+                bool((state.counting_rules or {}).get("allow_surplus_11_proviso", True))
             )
             self.chk_allow_surplus_11.blockSignals(False)
             show_finalized_locked_info(self, "已定案鎖死", "本月班表已定案鎖死，無法修改計次規則。")
@@ -990,7 +990,7 @@ class SettingsTab(QtWidgets.QWidget):
                 lbl = state.holiday_dates.get(d_iso, "國定假日")
                 by_wk.setdefault(wk, []).append(f"{d_obj.month}/{d_obj.day} {lbl}")
             wk_parts = [
-                f"{format_week_label(wk, include_cycle=False)}（{'、'.join(items)} → 折抵 2 診）"
+                f"{format_week_label(wk, include_cycle=False)}（{'、'.join(items)} → 折抵 {2 * len(items)} 診）"
                 for wk, items in sorted(by_wk.items())
             ]
             self.hol_status_lbl.setText("目前標記國定假日：" + " ｜ ".join(wk_parts))

@@ -8,6 +8,7 @@ so the splash screen renders immediately on launch before heavy imports load.
 from __future__ import annotations
 
 import ctypes
+import html
 from pathlib import Path
 import re
 import sys
@@ -20,13 +21,20 @@ ERROR_ALREADY_EXISTS = 183
 DEFAULT_MUTEX_NAME = "Local\\DentalAssistantScheduler_SingleInstance_v1"
 
 CHANGELOG_BULLETS: tuple[str, ...] = (
-    "• v1.2 導引式雙角色入口與密碼驗證：首頁「助理專用／排班 Leader 專用」分流、4/6 位數密碼登入、助理選單黑／灰顏色提示已鎖狀態",
-    "• v1.2 Leader 總覽排序與跨月同步：未鎖定助理置頂／已鎖定置底、助理鎖定後直回主頁、設定頁共用名單與密碼權威跨月自動同步",
-    "• v1.1 排班演算法升級：強制每週必留至少 1 天排休（週一～六最多 5 個上班日）、Ruby／Lily 預設不上晚診週目標 10 診（0 天三班）",
-    "• v1.1 人性化班型與體力保護：全面優先相連兩診（0 早＋晚拆班）、三診（早中晚）成對落在週一～五、禁止連續六診，三診隔天優先排休／次選午晚班",
-    "• v1.1 特休固定 2 診與可排日過剩提醒：預設關閉 11 診但書，過剩 ≥ 2 診逐日點名可排日並建議協調特休人天（自動去重）",
-    "• v1.1 排除活躍值日生排班與介面選項，保留螢幕週班表、A4 直式 PDF 與 Excel 最底列之空白「值日生：」手寫格",
-    "• 週日～週六四週期（28 天）雙月曆排假、跨月匯入、醫師紙本配色（K/C/N/I/P）與 A4 直式每週一頁 PDF／Excel 列印",
+    "一、排班基本規則",
+    "• 一週七天（週日～週六）：週日不開診、週六無夜診",
+    "• 標準 5 天內上滿 12 診（Ruby／Lily 10 診），全日三診隔天盡量不接早診",
+    "• 該週每一個國定假日減排 2 診；每選一天特休減排 2 診",
+    "• 每週排休 1 天（最多可選 2 天；送出鎖定後可再按一次解鎖後悔）",
+    "• ⚠️ 不請特休卻排休 2 天：一週扣掉週日和 2 天排休，只剩 4 天可以上班，卻一樣要上滿 12 診（其中 1 天排休一定得選週六，不然上不滿）＝ 連續 4 天從早上到晚上、連續12診 過勞！！對身體非常不健康，真的不建議！",
+    "二、AI 同步算最優解（沒有先選先贏）",
+    "• CP-SAT 從約 2^324 組合同步計算最優解，與助理選排休順序無關（沒有先選先贏）",
+    "三、AI 排完交還人工微調",
+    "• 解完後 AI 不再介入，由「我是老闆」點格子調班補人，系統即時算出目前排班情形並溫馨提醒（週日／週六晚診除外）",
+    "—",
+    "• v1.4 人工點格調班與即時復原：點選任一門診格即可填入／移人／換人，附復原鍵與 A4 直式每週一頁 PDF／Excel 預覽列印。",
+    "• v1.2 導引式入口與密碼驗證：首頁「我是助理／我是老闆」分流、4/8 位數密碼登入、助理選單黑／灰顏色提示已鎖狀態與跨月名單密碼自動同步。",
+    "• v1.1 人性化排休、特休與值日生：強制每週必留至少 1 天排休（0 早＋晚拆班）、特休固定折抵 2 診，並於班表與 A4 直式 PDF／Excel 最底列保留「值日生：」手寫格。",
 )
 
 
@@ -138,7 +146,7 @@ class StartupSplashScreen(QtWidgets.QWidget):
             | QtCore.Qt.WindowType.WindowStaysOnTopHint
         )
         super().__init__(parent, flags)
-        self.setFixedSize(560, 485)
+        self.setFixedSize(600, 560)
         self.setWindowTitle("智慧牙科助理排班系統")
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground, True)
 
@@ -212,7 +220,7 @@ class StartupSplashScreen(QtWidgets.QWidget):
         )
         body_lay.addWidget(self.subtitle_label, 0, QtCore.Qt.AlignmentFlag.AlignCenter)
 
-        self.meta_label = QtWidgets.QLabel("版本 1.2  ｜  作者：羅崇晉")
+        self.meta_label = QtWidgets.QLabel("版本 1.4  ｜  作者：羅崇晉")
         self.meta_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.meta_label.setStyleSheet(
             f'font-family: "{font_family}"; font-size: 9pt; color: #475569;'
@@ -228,19 +236,43 @@ class StartupSplashScreen(QtWidgets.QWidget):
         cl_lay.setContentsMargins(12, 8, 12, 8)
         cl_lay.setSpacing(4)
 
-        self.changelog_title_label = QtWidgets.QLabel("版本修改內容")
+        self.changelog_title_label = QtWidgets.QLabel("📋 排班規則開宗明義（v1.4）")
         self.changelog_title_label.setStyleSheet(
             f'font-family: "{font_family}"; font-size: 9.5pt; font-weight: 700; color: #0F172A; '
             "border: none; background: transparent;"
         )
         cl_lay.addWidget(self.changelog_title_label)
 
-        self.changelog_box = QtWidgets.QPlainTextEdit()
+        self.changelog_box = QtWidgets.QTextEdit()
         self.changelog_box.setReadOnly(True)
         self.changelog_box.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
-        self.changelog_box.setPlainText("\n".join(CHANGELOG_BULLETS))
+        warn_phrase = "• ⚠️ 不請特休卻排休 2 天：一週扣掉週日和 2 天排休，只剩 4 天可以上班，卻一樣要上滿 12 診（其中 1 天排休一定得選週六，不然上不滿）＝ 連續 4 天從早上到晚上、連續12診 過勞！！對身體非常不健康，真的不建議！"
+        html_lines: list[str] = []
+        for line in CHANGELOG_BULLETS:
+            if not line:
+                html_lines.append('<div style="height:4px;"></div>')
+                continue
+            if line == "—":
+                html_lines.append('<hr style="border:none; border-top:1px solid #CBD5E1; margin:6px 0;">')
+                continue
+            escaped = html.escape(line)
+            if line in (
+                "一、排班基本規則",
+                "二、AI 同步算最優解（沒有先選先贏）",
+                "三、AI 排完交還人工微調",
+            ):
+                html_lines.append(
+                    f'<p style="margin:4px 0 2px 0; font-weight:800; color:#0F172A;">{escaped}</p>'
+                )
+            elif line == warn_phrase:
+                html_lines.append(
+                    f'<p style="margin:0 0 3px 0; line-height:1.4;"><span style="color:#DC2626; font-weight:800;">{escaped}</span></p>'
+                )
+            else:
+                html_lines.append(f'<p style="margin:0 0 2px 0; line-height:1.4;">{escaped}</p>')
+        self.changelog_box.setHtml("".join(html_lines))
         self.changelog_box.setStyleSheet(
-            f'QPlainTextEdit {{ font-family: "{font_family}"; font-size: 8.8pt; color: #334155; '
+            f'QTextEdit {{ font-family: "{font_family}"; font-size: 8.8pt; color: #334155; '
             "background-color: transparent; border: none; }"
         )
         cl_lay.addWidget(self.changelog_box, 1)
@@ -258,7 +290,7 @@ class StartupSplashScreen(QtWidgets.QWidget):
         )
         footer.addWidget(self.status_label, 1)
 
-        self.btn_start = QtWidgets.QPushButton("開始排班")
+        self.btn_start = QtWidgets.QPushButton("我知道了")
         self.btn_start.setEnabled(False)
         self.btn_start.setDefault(True)
         self.btn_start.setAutoDefault(True)
@@ -303,7 +335,7 @@ class StartupSplashScreen(QtWidgets.QWidget):
         self._is_ready = bool(ready)
         self.btn_start.setEnabled(self._is_ready)
         if self._is_ready:
-            self.status_label.setText("系統載入完成，請點擊「開始排班」進入")
+            self.status_label.setText("已準備完成，閱讀完規則後請點擊「我知道了」進入")
             self.status_label.setStyleSheet(
                 f'font-family: "{_splash_font_family()}"; font-size: 9pt; font-weight: 600; color: #047857;'
             )

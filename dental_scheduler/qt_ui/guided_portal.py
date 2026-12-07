@@ -646,45 +646,87 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
     # Page 0: Role Home
     # ------------------------------------------------------------------
     def _build_home_page(self) -> QtWidgets.QWidget:
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
         page = QtWidgets.QWidget()
         outer = QtWidgets.QVBoxLayout(page)
-        outer.setContentsMargins(48, 36, 48, 36)
-        outer.setSpacing(18)
+        outer.setContentsMargins(36, 20, 36, 20)
+        outer.setSpacing(12)
 
         outer.addStretch(1)
 
         title = QtWidgets.QLabel("🦷 牙科助理智慧排班系統")
         title.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         title.setStyleSheet(
-            f"font-size:22pt; font-weight:800; color:{COLORS['text']}; background:transparent;"
+            f"font-size:21pt; font-weight:800; color:{COLORS['text']}; background:transparent;"
         )
         outer.addWidget(title)
 
-        subtitle = QtWidgets.QLabel("請選擇您的身分以進入對應操作畫面")
+        subtitle = QtWidgets.QLabel(
+            "歡迎使用！AI 幫大家先把耗時的班表初稿算好，最後的彈性微調一樣交給現場安心決定。"
+        )
         subtitle.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        subtitle.setWordWrap(True)
         subtitle.setStyleSheet(
-            f"font-size:11pt; color:{COLORS['text_muted']}; background:transparent; margin-bottom:8px;"
+            f"font-size:10.5pt; color:{COLORS['text_muted']}; background:transparent; margin-bottom:4px;"
         )
         outer.addWidget(subtitle)
 
-        btn_wrap = QtWidgets.QWidget()
-        btn_wrap.setMaximumWidth(640)
-        btn_lay = QtWidgets.QVBoxLayout(btn_wrap)
-        btn_lay.setContentsMargins(0, 8, 0, 8)
-        btn_lay.setSpacing(18)
+        center_wrap = QtWidgets.QWidget()
+        center_wrap.setMaximumWidth(680)
+        center_lay = QtWidgets.QVBoxLayout(center_wrap)
+        center_lay.setContentsMargins(0, 4, 0, 4)
+        center_lay.setSpacing(14)
+
+        self.home_rules_card = QtWidgets.QFrame()
+        self.home_rules_card.setStyleSheet(
+            "QFrame { background:#FFFBEB; border:1px solid #FDE68A; border-radius:12px; }"
+        )
+        rc_lay = QtWidgets.QVBoxLayout(self.home_rules_card)
+        rc_lay.setContentsMargins(16, 12, 16, 12)
+        rc_lay.setSpacing(6)
+
+        rc_title = QtWidgets.QLabel("📋 排班規則開宗明義（先看懂再出發）")
+        rc_title.setStyleSheet(
+            "font-size:10.5pt; font-weight:800; color:#92400E; background:transparent; border:none;"
+        )
+        rc_lay.addWidget(rc_title)
+
+        rc_body = QtWidgets.QLabel(
+            "<b>一、排班基本規則</b><br>"
+            "• 一週七天（週日～週六）：週日不開診、週六無夜診<br>"
+            "• 標準 5 天內上滿 12 診（Ruby／Lily 10 診），全日三診隔天盡量不接早診<br>"
+            "• 該週每一個國定假日減排 2 診；每選一天特休減排 2 診<br>"
+            "• 每週排休 1 天（最多可選 2 天；送出鎖定後可再按一次解鎖後悔）<br>"
+            "• <span style=\"color:#DC2626; font-weight:800;\">⚠️ 不請特休卻排休 2 天：一週扣掉週日和 2 天排休，只剩 4 天可以上班，卻一樣要上滿 12 診（其中 1 天排休一定得選週六，不然上不滿）＝ 連續 4 天從早上到晚上、連續12診 過勞！！對身體非常不健康，真的不建議！</span><br>"
+            "<b>二、AI 同步算最優解（沒有先選先贏）</b><br>"
+            "• CP-SAT 從約 2^324 組合同步計算最優解，與助理選排休順序無關（沒有先選先贏）<br>"
+            "<b>三、AI 排完交還人工微調</b><br>"
+            "• 解完後 AI 不再介入，由「我是老闆」點格子調班補人，系統即時算出目前排班情形並溫馨提醒（週日／週六晚診除外）"
+        )
+        rc_body.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        rc_body.setWordWrap(True)
+        rc_body.setStyleSheet(
+            "font-size:9pt; line-height:1.45; color:#78350F; background:transparent; border:none;"
+        )
+        rc_lay.addWidget(rc_body)
+        center_lay.addWidget(self.home_rules_card)
 
         # TOP: Assistant role button (Purple theme)
         self.btn_role_assistant = QtWidgets.QPushButton(
-            "🙋 助理專用\n"
-            "選取姓名 → 登記四週排休與特休 → 儲存送出並鎖定"
+            "🙋 我是助理\n"
+            "點選自己的名字 → 輕鬆勾選四週排休與特休 → 送出保存"
         )
-        self.btn_role_assistant.setMinimumHeight(130)
+        self.btn_role_assistant.setMinimumHeight(104)
         self.btn_role_assistant.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.btn_role_assistant.setStyleSheet(
             "QPushButton {"
             "  background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #7C3AED, stop:1 #5B21B6);"
             "  color: #FFFFFF; border: 2px solid #A78BFA; border-radius: 14px;"
-            "  font-size: 13.5pt; font-weight: 800; padding: 18px 24px; text-align: left;"
+            "  font-size: 12.5pt; font-weight: 800; padding: 14px 22px; text-align: left;"
             "}"
             "QPushButton:hover {"
             "  background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #6D28D9, stop:1 #4C1D95);"
@@ -692,20 +734,20 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
             "}"
         )
         self.btn_role_assistant.clicked.connect(self.open_assistant_picker)
-        btn_lay.addWidget(self.btn_role_assistant)
+        center_lay.addWidget(self.btn_role_assistant)
 
-        # BOTTOM: Leader role button (Deep Blue / Emerald theme)
+        # BOTTOM: God's Eye role button (Deep Blue / Emerald theme)
         self.btn_role_leader = QtWidgets.QPushButton(
-            "🧭 排班 Leader 專用\n"
-            "進入 v1.2 完整排班管理主畫面，一目瞭然查看全員已鎖定排休與特休"
+            "💼 我是老闆\n"
+            "進入 v1.4 全診所班表總覽與彈性調度畫面，AI 排完後自由點格微調"
         )
-        self.btn_role_leader.setMinimumHeight(130)
+        self.btn_role_leader.setMinimumHeight(104)
         self.btn_role_leader.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.btn_role_leader.setStyleSheet(
             "QPushButton {"
             "  background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0F172A, stop:1 #047857);"
             "  color: #FFFFFF; border: 2px solid #34D399; border-radius: 14px;"
-            "  font-size: 13.5pt; font-weight: 800; padding: 18px 24px; text-align: left;"
+            "  font-size: 12.5pt; font-weight: 800; padding: 14px 22px; text-align: left;"
             "}"
             "QPushButton:hover {"
             "  background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #1E293B, stop:1 #065F46);"
@@ -713,16 +755,17 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
             "}"
         )
         self.btn_role_leader.clicked.connect(self._prompt_and_open_leader)
-        btn_lay.addWidget(self.btn_role_leader)
+        center_lay.addWidget(self.btn_role_leader)
 
         center_row = QtWidgets.QHBoxLayout()
         center_row.addStretch(1)
-        center_row.addWidget(btn_wrap, 2)
+        center_row.addWidget(center_wrap, 2)
         center_row.addStretch(1)
         outer.addLayout(center_row)
 
-        outer.addStretch(2)
-        return page
+        outer.addStretch(1)
+        scroll.setWidget(page)
+        return scroll
 
     # ------------------------------------------------------------------
     # Page 1: Assistant Picker
@@ -765,6 +808,32 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
         hint.setWordWrap(True)
         hint.setStyleSheet(f"font-size:9.5pt; color:{COLORS['text_subtle']};")
         lay.addWidget(hint)
+
+        self.picker_rules_card = QtWidgets.QFrame()
+        self.picker_rules_card.setStyleSheet(
+            "QFrame { background:#FFFBEB; border:1px solid #FDE68A; border-radius:10px; }"
+        )
+        pr_lay = QtWidgets.QVBoxLayout(self.picker_rules_card)
+        pr_lay.setContentsMargins(14, 10, 14, 10)
+        pr_lay.setSpacing(4)
+        pr_title = QtWidgets.QLabel("📋 填寫前小提醒（開宗明義 3 原則）")
+        pr_title.setStyleSheet(
+            "font-size:9.8pt; font-weight:800; color:#92400E; background:transparent; border:none;"
+        )
+        pr_lay.addWidget(pr_title)
+        pr_body = QtWidgets.QLabel(
+            "<b>一、排班基本規則</b>：週日不開診、週六無夜診；標準 5 天 12 診（Ruby／Lily 10 診）；該週每一個國定假日減排 2 診、每選一天特休減排 2 診；每週排休 1 天（最多 2 天；鎖定後可再按一次解鎖後悔）<br>"
+            "• <span style=\"color:#DC2626; font-weight:800;\">⚠️ 不請特休卻排休 2 天：一週扣掉週日和 2 天排休，只剩 4 天可以上班，卻一樣要上滿 12 診（其中 1 天排休一定得選週六，不然上不滿）＝ 連續 4 天從早上到晚上、連續12診 過勞！！對身體非常不健康，真的不建議！</span><br>"
+            "<b>二、沒有先選先贏</b>：CP-SAT 從約 2^324 組合同步計算最優解，與助理選排休順序無關（沒有先選先贏）<br>"
+            "<b>三、AI 排完交還人工微調</b>：解完後 AI 不再介入，由「我是老闆」點格子調班補人，系統即時算出目前排班情形並溫馨提醒"
+        )
+        pr_body.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        pr_body.setWordWrap(True)
+        pr_body.setStyleSheet(
+            "font-size:8.5pt; line-height:1.4; color:#78350F; background:transparent; border:none;"
+        )
+        pr_lay.addWidget(pr_body)
+        lay.addWidget(self.picker_rules_card)
 
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
@@ -963,7 +1032,7 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
             f"QPushButton:hover {{ background:{COLORS['success_hover']}; }}"
             "QPushButton:disabled { background:#CBD5E1; color:#64748B; }"
         )
-        self.btn_submit_lock.clicked.connect(lambda: self.submit_and_lock(confirm_partial=True))
+        self.btn_submit_lock.clicked.connect(self._on_submit_or_unlock_clicked)
         top_actions.addWidget(self.btn_submit_lock)
         hdr_box.addLayout(top_actions)
 
@@ -1029,7 +1098,17 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
         self.summary_card.setStyleSheet(
             "QFrame { background:#FFFFFF; border:1px solid #E2E8F0; border-radius:14px; }"
         )
-        sum_lay = QtWidgets.QVBoxLayout(self.summary_card)
+        sum_card_outer = QtWidgets.QVBoxLayout(self.summary_card)
+        sum_card_outer.setContentsMargins(0, 0, 0, 0)
+        sum_card_outer.setSpacing(0)
+
+        sum_scroll = QtWidgets.QScrollArea()
+        sum_scroll.setWidgetResizable(True)
+        sum_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        sum_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        sum_body = QtWidgets.QWidget()
+        sum_body.setStyleSheet("background: transparent;")
+        sum_lay = QtWidgets.QVBoxLayout(sum_body)
         sum_lay.setContentsMargins(16, 16, 16, 16)
         sum_lay.setSpacing(10)
 
@@ -1083,17 +1162,33 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
 
         sum_lay.addStretch()
 
-        legend_lbl = QtWidgets.QLabel(
-            "• 🟣 排休：每週日～六限選 1 天\n"
-            "• 🔴 特休：特休優先，同日會取消排休\n"
-            "• 🔒 週日固定休診，不可選假"
+        self.overwork_warning_label = QtWidgets.QLabel(
+            "⚠️ 警告：連續12診 過勞！！\n"
+            "這週沒請特休卻排了 2 天排休，扣掉週日只剩 4 天上班卻要上滿 12 診 ＝ 連上 4 天從早到晚全天班！對身體非常不健康，請再三考慮！"
         )
+        self.overwork_warning_label.setWordWrap(True)
+        self.overwork_warning_label.setStyleSheet(
+            "font-size: 16pt; font-weight: 900; color: #DC2626; background: #FEF2F2; "
+            "border: 2px solid #DC2626; border-radius: 10px; padding: 10px 12px;"
+        )
+        self.overwork_warning_label.setVisible(False)
+        sum_lay.addWidget(self.overwork_warning_label)
+
+        legend_lbl = QtWidgets.QLabel(
+            "• 🟣 排休：每週日～六最多可選 2 天（選 2 天且不請特休會跳出過勞警告，並顯示紅字「<span style=\"color:#DC2626; font-weight:800;\">連續12診 過勞（對身體不健康）</span>」）<br>"
+            "• 🔴 特休：特休優先，同日會取消排休<br>"
+            "• 🔒 週日固定休診，不可選假；送出鎖定後可隨時再按一次解鎖後悔修改"
+        )
+        legend_lbl.setTextFormat(QtCore.Qt.TextFormat.RichText)
         legend_lbl.setWordWrap(True)
         legend_lbl.setStyleSheet(
             f"font-size:8.4pt; color:{COLORS['text_subtle']}; background:#F8FAFC; "
             "padding:9px 10px; border-radius:8px; border:1px solid #E2E8F0;"
         )
         sum_lay.addWidget(legend_lbl)
+
+        sum_scroll.setWidget(sum_body)
+        sum_card_outer.addWidget(sum_scroll)
 
         self._asst_body_layout.addWidget(self.summary_card, 1)
         self._asst_body_scroll.setWidget(body_host)
@@ -1305,19 +1400,37 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
         finalized = bool(self.state.finalized)
         effective_locked = (locked or finalized) and not self._dirty_unsaved
 
+        default_submit_style = (
+            f"QPushButton {{ background:{COLORS['success']}; color:#FFFFFF; border:none; "
+            "border-radius:6px; padding:7px 14px; font-weight:800; font-size:9.5pt; }}"
+            f"QPushButton:hover {{ background:{COLORS['success_hover']}; }}"
+            "QPushButton:disabled { background:#CBD5E1; color:#64748B; }"
+        )
+        unlock_amber_style = (
+            "QPushButton { background:#D97706; color:#FFFFFF; border:none; "
+            "border-radius:6px; padding:7px 14px; font-weight:800; font-size:9.5pt; }"
+            "QPushButton:hover { background:#B45309; }"
+            "QPushButton:disabled { background:#CBD5E1; color:#64748B; }"
+        )
+
         if finalized:
             self.locked_banner.setText("🔒 本月班表已定案鎖死，無法修改排休或特休。")
             self.locked_banner.setVisible(True)
             self.btn_submit_lock.setEnabled(False)
-            self.btn_submit_lock.setText("💾 儲存送出並鎖定")
+            self.btn_submit_lock.setStyleSheet(default_submit_style)
+            self.btn_submit_lock.setText("🔒 本月已定案鎖死")
         elif locked and not self._dirty_unsaved:
-            self.locked_banner.setText("🔒 本週期排休與特休已儲存送出並鎖定，如需修改請聯繫排班 Leader 解鎖")
+            self.locked_banner.setText(
+                "🔒 本週期排休與特休已儲存送出並鎖定；若後悔想修改，直接按下方「🔓 再按一次解鎖後悔（重新修改）」即可立刻解鎖重填！"
+            )
             self.locked_banner.setVisible(True)
-            self.btn_submit_lock.setEnabled(False)
-            self.btn_submit_lock.setText("💾 儲存送出並鎖定")
+            self.btn_submit_lock.setEnabled(True)
+            self.btn_submit_lock.setStyleSheet(unlock_amber_style)
+            self.btn_submit_lock.setText("🔓 再按一次解鎖後悔（重新修改）")
         else:
             self.locked_banner.setVisible(False)
             self.btn_submit_lock.setEnabled(asst is not None)
+            self.btn_submit_lock.setStyleSheet(default_submit_style)
             self.btn_submit_lock.setText("💾 重試儲存並鎖定" if self._dirty_unsaved else "💾 儲存送出並鎖定")
 
         self._update_mode_buttons_ui()
@@ -1444,6 +1557,8 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
         if asst is None:
             self.summary_progress_lbl.setText("")
             self.summary_weeks_lbl.setText("")
+            if hasattr(self, "overwork_warning_label"):
+                self.overwork_warning_label.setVisible(False)
             return
 
         done_wks, total_wks, _miss_wks = assistant_cycle_off_progress(self.state, asst, c_idx)
@@ -1462,12 +1577,18 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
         sched_set = set(asst.scheduled_off_dates)
         annual_set = set(asst.annual_leave_dates)
         lines: list[str] = []
+        overwork_weeks: list[str] = []
+        missing_sat_in_overwork = False
         for idx, wk in enumerate(cyc_weeks):
             ws = dt.date.fromisoformat(wk)
             we = ws + dt.timedelta(days=6)
             week_dates = [(ws + dt.timedelta(days=i)).isoformat() for i in range(7)]
             wk_offs = [d for d in week_dates if d in sched_set]
             wk_anns = [d for d in week_dates if d in annual_set]
+            if len(wk_offs) >= 2 and len(wk_anns) == 0:
+                overwork_weeks.append(wk)
+                if not any(dt.date.fromisoformat(d).weekday() == 5 for d in wk_offs):
+                    missing_sat_in_overwork = True
             wk_status = assistant_week_off_status(self.state, asst, wk)
             has_off = wk_status != "missing"
 
@@ -1514,6 +1635,19 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
             lines.append(f"<b>第 {idx + 1} 週</b>（{date_span}）<br>排休：{off_txt}{ann_txt}")
 
         self.summary_weeks_lbl.setText("<br><br>".join(lines))
+
+        if hasattr(self, "overwork_warning_label"):
+            if overwork_weeks:
+                warn_txt = (
+                    "⚠️ 警告：連續12診 過勞！！\n"
+                    "這週沒請特休卻排了 2 天排休，扣掉週日只剩 4 天上班卻要上滿 12 診 ＝ 連上 4 天從早到晚全天班！對身體非常不健康，請再三考慮！"
+                )
+                if missing_sat_in_overwork:
+                    warn_txt += "\n（提醒：週六沒晚診，其中 1 天排休得選週六才上得滿 12 診）"
+                self.overwork_warning_label.setText(warn_txt)
+                self.overwork_warning_label.setVisible(True)
+            else:
+                self.overwork_warning_label.setVisible(False)
 
     def _update_reminder_banner(self, locked: bool) -> None:
         if self._last_save_error:
@@ -1624,9 +1758,9 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
         self._reload_state()
         dlg = _PinPromptDialog(
             self,
-            title="排班 Leader 身份驗證",
-            subtitle="請輸入排班 Leader 6 位數密碼，驗證成功後即可進入 v1.2 主畫面。",
-            expected_len=6,
+            title="老闆身份驗證",
+            subtitle="請輸入老闆 8 位數密碼，驗證成功後即可進入 v1.4 完整排班畫面。",
+            expected_len=8,
             verify_fn=self._verify_leader_credential,
             accent_color="#047857",
         )
@@ -1656,13 +1790,13 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
 
         c_idx = cycle_index_for_date(date_str)
         if is_assistant_cycle_locked(self.state, asst.name, c_idx):
-            self.locked_banner.setText("🔒 本週期排休與特休已儲存送出並鎖定，如需修改請聯繫排班 Leader 解鎖")
+            self.locked_banner.setText("🔒 本週期排休與特休已送出保存，如需修改請透過「我是老闆」協助解鎖")
             self.locked_banner.setVisible(True)
             if self.show_popups:
                 QtWidgets.QMessageBox.information(
                     self,
                     "本週期已鎖定",
-                    "🔒 本週期排休與特休已儲存送出並鎖定，如需修改請聯繫排班 Leader 解鎖",
+                    "🔒 本週期排休與特休已送出保存，如需修改請透過「我是老闆」協助解鎖",
                 )
             return False
 
@@ -1737,26 +1871,42 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
             return saved
 
         wk = week_key_for_date(date_str)
-        existing_other = [ed for ed in asst.scheduled_off_dates if week_key_for_date(ed) == wk and ed != date_str]
-        if existing_other and self.show_popups:
-            ans = QtWidgets.QMessageBox.question(
-                self,
-                "確認更換排休日",
-                f"該週已有排休 {', '.join(existing_other)}，每人每週限選 1 天排休，是否改為 {date_str}？",
-                QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.Cancel,
-                QtWidgets.QMessageBox.StandardButton.Cancel,
-            )
-            if ans != QtWidgets.QMessageBox.StandardButton.Yes:
-                return False
+        existing_other = sorted(
+            ed for ed in asst.scheduled_off_dates if week_key_for_date(ed) == wk and ed != date_str
+        )
+        if len(existing_other) >= 2:
+            oldest_d = existing_other[0]
+            if self.show_popups:
+                ans = QtWidgets.QMessageBox.question(
+                    self,
+                    "確認更換排休日",
+                    f"該週已達排休上限 2 天（{', '.join(existing_other)}），是否將最早的 {oldest_d} 改為 {date_str}？",
+                    QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.Cancel,
+                    QtWidgets.QMessageBox.StandardButton.Cancel,
+                )
+                if ans != QtWidgets.QMessageBox.StandardButton.Yes:
+                    return False
+            set_assistant_scheduled_off(asst, oldest_d, False)
 
-        for old_d in existing_other:
-            set_assistant_scheduled_off(asst, old_d, False)
         # Mirror CalendarTab: choosing a 排休 day clears this week's 特例不排休 override.
         set_assistant_week_no_off(self.state, asst.name, wk, False)
         set_assistant_scheduled_off(asst, date_str, True)
         self._override_reminder = ""
         saved = self._save_current_state()
         self._refresh_assistant_page()
+
+        if len(existing_other) == 1:
+            ws = dt.date.fromisoformat(wk)
+            week_dates = [(ws + dt.timedelta(days=i)).isoformat() for i in range(7)]
+            has_annual_in_wk = any(d in asst.annual_leave_dates for d in week_dates)
+            if not has_annual_in_wk and self.show_popups:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "⚠️ 過勞風險警告",
+                    "警告：連續12診 過勞！！\n\n"
+                    "本週已點選 2 天排休且未請特休，將會排成「四天連上 12 診」，"
+                    "請務必留意身體負荷（系統不限制，仍已為您登記；若要排滿 12 診其中 1 天需排休在週六）。",
+                )
         return saved
 
     def submit_and_lock(self, confirm_partial: bool = True) -> bool:
@@ -1809,6 +1959,44 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
             )
         self.open_home()
         return True
+
+    def unlock_self(self) -> bool:
+        if self._corrupt_file_guard is not None:
+            return False
+        asst = self.state.assistants.get(self._active_assistant_name)
+        if asst is None or self.state.finalized:
+            return False
+        c_idx = max(1, int(self._active_cycle or 1))
+        if not is_assistant_cycle_locked(self.state, asst.name, c_idx):
+            self._refresh_assistant_page()
+            return True
+        prev_weekly_locks = copy.deepcopy(self.state.weekly_off_locks)
+        prev_cycle_locks = copy.deepcopy(self.state.assistant_cycle_locks)
+        prev_leave_locked = asst.leave_locked
+        prev_dirty = self._dirty_unsaved
+        prev_override = self._override_reminder
+        set_assistant_cycle_locked(self.state, asst.name, c_idx, False)
+        if not self._save_current_state():
+            self.state.weekly_off_locks = prev_weekly_locks
+            self.state.assistant_cycle_locks = prev_cycle_locks
+            asst.leave_locked = prev_leave_locked
+            self._dirty_unsaved = prev_dirty
+            self._override_reminder = prev_override
+            self._refresh_assistant_page()
+            return False
+        self._override_reminder = "🔓 已解鎖！您可以安心重新修改排休與特休，改完後再按一次「💾 儲存送出並鎖定」即可。"
+        self._refresh_assistant_page()
+        self._refresh_picker_page()
+        return True
+
+    def _on_submit_or_unlock_clicked(self) -> None:
+        asst = self.state.assistants.get(self._active_assistant_name)
+        c_idx = max(1, int(self._active_cycle or 1))
+        locked = bool(asst is not None and is_assistant_cycle_locked(self.state, asst.name, c_idx))
+        if locked and not self._dirty_unsaved and not self.state.finalized:
+            self.unlock_self()
+        else:
+            self.submit_and_lock(confirm_partial=True)
 
     def open_leader_mode(self) -> Any:
         if not self._guard_unsaved_navigation():

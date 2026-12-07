@@ -18,6 +18,7 @@ from dental_scheduler.exporter import export_schedule_to_excel
 from dental_scheduler.models import (
     AppState,
     HARD_DAILY_MAX_HOURS,
+    HARD_WEEKLY_CLINIC_CAP,
     HARD_WEEKLY_MAX_HOURS,
     MONTH,
     YEAR,
@@ -330,6 +331,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.prev_result: Optional[ScheduleResult] = self._deserialize_result(self.state.prev_result)
 
         self._dirty_tabs: set[int] = set()
+        self._dirty_widgets: set[QtWidgets.QWidget] = set()
         self._zoom_scale: float = 1.0
 
         icon_path = app_icon_path()
@@ -477,21 +479,21 @@ class MainWindow(QtWidgets.QMainWindow):
         root_lay.setContentsMargins(0, 0, 0, 0)
         root_lay.setSpacing(0)
 
-        # ---- Top Dark Header Bar ----
+        # ---- Top Light Apple Header Bar ----
         hdr = QtWidgets.QFrame()
         hdr.setObjectName("HeaderBar")
         h_lay = QtWidgets.QHBoxLayout(hdr)
-        h_lay.setContentsMargins(12, 7, 12, 7)
-        h_lay.setSpacing(6)
+        h_lay.setContentsMargins(14, 8, 14, 8)
+        h_lay.setSpacing(8)
 
         if self._on_back_to_portal is not None:
             self.btn_back_portal = QtWidgets.QPushButton("🏠 返回角色入口")
             self.btn_back_portal.setMinimumWidth(0)
             self.btn_back_portal.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
             self.btn_back_portal.setStyleSheet(
-                "QPushButton { background:#334155; color:#FFFFFF; border:1px solid #475569; "
-                "font-weight:700; padding:4px 9px; border-radius:4px; }"
-                "QPushButton:hover { background:#475569; }"
+                f"QPushButton {{ background:{COLORS['bg']}; color:{COLORS['text']}; border:1px solid {COLORS['grid_line']}; "
+                "font-weight:600; padding:5px 11px; border-radius:8px; }"
+                "QPushButton:hover { background:#E8E8ED; }"
             )
             self.btn_back_portal.clicked.connect(self._handle_back_to_portal)
             h_lay.addWidget(self.btn_back_portal)
@@ -501,21 +503,23 @@ class MainWindow(QtWidgets.QMainWindow):
         self.title_lbl.setMinimumWidth(0)
         h_lay.addWidget(self.title_lbl)
 
+        self.month_cb = QtWidgets.QComboBox()
+        self.month_cb.setMinimumWidth(112)
+        self.month_cb.currentIndexChanged.connect(self._on_month_combo_changed)
+        h_lay.addWidget(self.month_cb)
+
         self.demo_pill = QtWidgets.QLabel("試排資料")
         self.demo_pill.setToolTip("目前為示範／試排資料（預設能力／時間／排假），確認後可於設定頁轉為正式規則")
         self.demo_pill.setStyleSheet(
-            f"background:{COLORS['warning_soft']}; color:#92400E; font-size:8.5pt; font-weight:700; padding:3px 7px; border-radius:4px;"
+            f"background:{COLORS['warning_soft']}; color:#92400E; font-size:8.5pt; font-weight:700; padding:3px 7px; border-radius:6px;"
         )
+        self.demo_pill.setVisible(False)
         h_lay.addWidget(self.demo_pill)
         h_lay.addStretch(1)
 
         self.btn_solve = QtWidgets.QPushButton("⚡ 正式排班")
         self.btn_solve.setObjectName("SuccessBtn")
         self.btn_solve.clicked.connect(self.request_formal_solve)
-
-        btn_gaps = QtWidgets.QPushButton("🚨 查看缺口")
-        btn_gaps.setObjectName("DangerBtn")
-        btn_gaps.clicked.connect(self.open_gaps_tab)
 
         btn_print = QtWidgets.QPushButton("🖨️ 預覽列印")
         btn_print.setObjectName("PrimaryBtn")
@@ -525,81 +529,63 @@ class MainWindow(QtWidgets.QMainWindow):
         btn_excel.setObjectName("PrimaryBtn")
         btn_excel.clicked.connect(lambda: self.export_excel())
 
-        for b in (self.btn_solve, btn_gaps, btn_print, btn_excel):
+        self.btn_settings_gear = QtWidgets.QPushButton("⚙️ 設定")
+        self.btn_settings_gear.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_settings_gear.setToolTip("開啟醫師門診、人員規則、國定假日、缺口診斷與歷史統計設定")
+        self.btn_settings_gear.setStyleSheet(
+            f"QPushButton {{ background:{COLORS['bg']}; color:{COLORS['text']}; border:1px solid {COLORS['grid_line']}; "
+            "font-weight:600; padding:5px 12px; border-radius:8px; }"
+            "QPushButton:hover { background:#E8E8ED; }"
+        )
+        self.btn_settings_gear.clicked.connect(lambda: self.open_settings_dialog(show_modal=False))
+
+        for b in (self.btn_solve, btn_print, btn_excel, self.btn_settings_gear):
             h_lay.addWidget(b)
         root_lay.addWidget(hdr)
 
-        # ---- Status Strip (2 compact rows for <=1440px width at 120% zoom) ----
+        # ---- Single-Row Sleek Status Strip ----
         strip = QtWidgets.QFrame()
         strip.setObjectName("StatusStrip")
-        s_outer = QtWidgets.QVBoxLayout(strip)
-        s_outer.setContentsMargins(10, 4, 10, 4)
-        s_outer.setSpacing(4)
+        s_lay = QtWidgets.QHBoxLayout(strip)
+        s_lay.setContentsMargins(14, 5, 14, 5)
+        s_lay.setSpacing(8)
 
-        s_lay = QtWidgets.QHBoxLayout()
-        s_lay.setSpacing(6)
-        s_lay.addWidget(QtWidgets.QLabel("📅 月份："))
-        self.month_cb = QtWidgets.QComboBox()
-        self.month_cb.setMinimumWidth(110)
-        self.month_cb.currentIndexChanged.connect(self._on_month_combo_changed)
-        s_lay.addWidget(self.month_cb)
+        self.optimality_badge = QtWidgets.QLabel("尚未排班")
+        self.optimality_badge.setStyleSheet(
+            f"background:{COLORS['bg']}; color:{COLORS['text_muted']}; font-weight:700; padding:2px 9px; border-radius:6px;"
+        )
+        self.optimality_badge.setMinimumWidth(0)
+        s_lay.addWidget(self.optimality_badge)
 
-        add_m_btn = QtWidgets.QPushButton("＋預建月份")
-        add_m_btn.clicked.connect(self.open_create_future_months_dialog)
-        s_lay.addWidget(add_m_btn)
-
-        self.btn_import_adjacent = QtWidgets.QPushButton("📥 匯入他期資料")
-        self.btn_import_adjacent.setToolTip("匯入相鄰四週週期排班資料（JSON），合併診次並鎖定既有跟診班次不重排")
-        self.btn_import_adjacent.clicked.connect(lambda: self.import_adjacent_month())
-        s_lay.addWidget(self.btn_import_adjacent)
-
-        self.holiday_btn = QtWidgets.QPushButton("🎌 國定假日")
-        self.holiday_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.holiday_btn.clicked.connect(self.open_holiday_manager)
-        s_lay.addWidget(self.holiday_btn)
+        self.summary_badge = QtWidgets.QLabel("")
+        self.summary_badge.setStyleSheet(f"color:{COLORS['text']}; font-weight:600;")
+        self.summary_badge.setMinimumWidth(0)
+        self.summary_badge.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred)
+        s_lay.addWidget(self.summary_badge, 1)
 
         self.clinics_badge = QtWidgets.QLabel("本週期 135 診")
         self.clinics_badge.setStyleSheet(
-            f"background:{COLORS['primary_soft']}; color:{COLORS['primary']}; font-weight:700; padding:2px 7px; border-radius:4px;"
+            f"background:{COLORS['primary_soft']}; color:{COLORS['primary']}; font-weight:600; padding:2px 8px; border-radius:6px;"
         )
         s_lay.addWidget(self.clinics_badge)
 
         self.cycle_status_pill = QtWidgets.QLabel("🔄 第 1 週期 (12/27–1/23 四週變形)")
         self.cycle_status_pill.setStyleSheet(
-            f"background:#EDE9FE; color:#5B21B6; font-weight:700; padding:2px 7px; border-radius:4px;"
+            f"background:{COLORS['bg']}; color:{COLORS['text_muted']}; font-weight:600; padding:2px 8px; border-radius:6px;"
         )
         s_lay.addWidget(self.cycle_status_pill)
 
-        s_lay.addStretch(1)
-        s_lay.addWidget(QtWidgets.QLabel("比例："))
+        self.diff_status_lbl = QtWidgets.QLabel("")
+        self.diff_status_lbl.setStyleSheet(f"color:{COLORS['purple']}; font-weight:600;")
+        self.diff_status_lbl.setMinimumWidth(0)
+        s_lay.addWidget(self.diff_status_lbl)
+
         self.zoom_cb = QtWidgets.QComboBox()
         for val, lbl in [(0.90, "90%"), (1.00, "100%"), (1.10, "110%"), (1.20, "120%")]:
             self.zoom_cb.addItem(lbl, val)
         self.zoom_cb.setCurrentIndex(1)
         self.zoom_cb.currentIndexChanged.connect(self._on_zoom_changed)
         s_lay.addWidget(self.zoom_cb)
-        s_outer.addLayout(s_lay)
-
-        s_row2 = QtWidgets.QHBoxLayout()
-        s_row2.setSpacing(8)
-        self.optimality_badge = QtWidgets.QLabel("尚未排班")
-        self.optimality_badge.setStyleSheet(
-            f"background:#E2E8F0; color:{COLORS['text_muted']}; font-weight:700; padding:2px 8px; border-radius:4px;"
-        )
-        self.optimality_badge.setMinimumWidth(0)
-        s_row2.addWidget(self.optimality_badge)
-
-        self.summary_badge = QtWidgets.QLabel("")
-        self.summary_badge.setStyleSheet("font-weight:700;")
-        self.summary_badge.setMinimumWidth(0)
-        self.summary_badge.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred)
-        s_row2.addWidget(self.summary_badge, 1)
-
-        self.diff_status_lbl = QtWidgets.QLabel("")
-        self.diff_status_lbl.setStyleSheet(f"color:{COLORS['purple']}; font-weight:700;")
-        self.diff_status_lbl.setMinimumWidth(0)
-        s_row2.addWidget(self.diff_status_lbl)
-        s_outer.addLayout(s_row2)
 
         root_lay.addWidget(strip)
 
@@ -734,18 +720,60 @@ class MainWindow(QtWidgets.QMainWindow):
             get_state=lambda: self.state,
         )
 
-        self.tabs.addTab(self.calendar_tab, "📅 醫師／排假月曆")
-        self.tabs.addTab(self.doctor_maint_tab, "🗓️ 醫師門診維護")
-        self.tabs.addTab(self.schedule_tab, "📋 週班表與檢視")
-        self.tabs.addTab(self.gaps_tab, "🚨 缺口與診斷協調")
-        self.tabs.addTab(self.settings_tab, "⚙️ 規則與人員設定")
-        self.tabs.addTab(self.history_tab, "📚 歷史與年度統計")
+        self.tabs.addTab(self.schedule_tab, "📋 週班表與調班")
+        self.tabs.addTab(self.calendar_tab, "🗓️ 助理排假月曆")
 
         wrap = QtWidgets.QWidget()
         wlay = QtWidgets.QVBoxLayout(wrap)
         wlay.setContentsMargins(6, 6, 6, 6)
         wlay.addWidget(self.tabs)
         root_lay.addWidget(wrap, 1)
+
+        # ---- Gear Settings Dialog (tucks all setup/admin tabs cleanly out of the everyday 2-tab workspace) ----
+        self.settings_dialog = QtWidgets.QDialog(self)
+        self.settings_dialog.show_error_popup = self.show_error_popup
+        self.settings_dialog.state_dir = self.state_dir
+        self.settings_dialog.calendar_tab = self.calendar_tab
+        self.settings_dialog.get_active_cycle_index = self.get_active_cycle_index
+        self.settings_dialog._adjacent_month_states = self._adjacent_month_states
+        self.settings_dialog._active_cycle_week_keys = self._active_cycle_week_keys
+        self.settings_dialog.setWindowTitle("⚙️ 系統與排班設定")
+        self.settings_dialog.resize(1180, 760)
+        sd_lay = QtWidgets.QVBoxLayout(self.settings_dialog)
+        sd_lay.setContentsMargins(10, 10, 10, 10)
+        sd_lay.setSpacing(8)
+
+        sd_bar = QtWidgets.QHBoxLayout()
+        sd_bar.setSpacing(6)
+        self.holiday_btn = QtWidgets.QPushButton("🎌 國定假日")
+        self.holiday_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.holiday_btn.clicked.connect(self.open_holiday_manager)
+        sd_bar.addWidget(self.holiday_btn)
+
+        self.btn_add_month = QtWidgets.QPushButton("＋預建月份")
+        self.btn_add_month.clicked.connect(self.open_create_future_months_dialog)
+        sd_bar.addWidget(self.btn_add_month)
+
+        self.btn_import_adjacent = QtWidgets.QPushButton("📥 匯入他期資料")
+        self.btn_import_adjacent.setToolTip("匯入相鄰四週週期排班資料（JSON），合併診次並鎖定既有跟診班次不重排")
+        self.btn_import_adjacent.clicked.connect(lambda: self.import_adjacent_month())
+        sd_bar.addWidget(self.btn_import_adjacent)
+
+        sd_bar.addStretch(1)
+        sd_close_btn = QtWidgets.QPushButton("完成關閉")
+        sd_close_btn.setObjectName("PrimaryBtn")
+        sd_close_btn.clicked.connect(self.settings_dialog.close)
+        sd_bar.addWidget(sd_close_btn)
+        sd_lay.addLayout(sd_bar)
+
+        self.settings_tabs = QtWidgets.QTabWidget()
+        self.settings_tabs.setDocumentMode(False)
+        self.settings_tabs.addTab(self.doctor_maint_tab, "🩺 醫師門診維護")
+        self.settings_tabs.addTab(self.settings_tab, "⚙️ 規則與人員設定")
+        self.settings_tabs.addTab(self.gaps_tab, "🚨 缺口與診斷協調")
+        self.settings_tabs.addTab(self.history_tab, "📚 歷史與年度統計")
+        self.settings_tabs.currentChanged.connect(self._on_settings_tab_changed)
+        sd_lay.addWidget(self.settings_tabs, 1)
 
     # ------------------------------------------------------------------
     # Date/Cycle Preservation & Cross-Tab Jump Handlers
@@ -883,17 +911,19 @@ class MainWindow(QtWidgets.QMainWindow):
             if hasattr(self.schedule_tab, "current_cycle_index") and self.schedule_tab.current_cycle_index() != c_idx:
                 self.schedule_tab.set_active_cycle(c_idx)
             if populated > 0:
-                self._dirty_tabs.update({0, 1, 2, 3, 4})
-                cur_tab = self.tabs.currentIndex()
-                if cur_tab in (0, 1, 2):
-                    self._refresh_tab(cur_tab)
-                    self._dirty_tabs.discard(cur_tab)
+                self._mark_all_widgets_dirty()
+                cur_w = self.tabs.currentWidget()
+                if cur_w in (self.schedule_tab, self.calendar_tab):
+                    self._refresh_widget(cur_w)
+                    self._dirty_widgets.discard(cur_w)
             self._update_status_badges()
-            self._dirty_tabs.update({3, 4})
-            current = self.tabs.currentIndex()
-            if current in (3, 4):
-                self._refresh_tab(current)
-                self._dirty_tabs.discard(current)
+            for t_w in (self.gaps_tab, self.settings_tab):
+                self._dirty_widgets.add(t_w)
+            if self.settings_dialog.isVisible():
+                cur_sw = self.settings_tabs.currentWidget()
+                if cur_sw in (self.gaps_tab, self.settings_tab):
+                    self._refresh_widget(cur_sw)
+                    self._dirty_widgets.discard(cur_sw)
         finally:
             self._syncing_cycle = False
 
@@ -984,17 +1014,44 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             self.refresh_all()
 
+    def _all_page_widgets(self) -> tuple[QtWidgets.QWidget, ...]:
+        return (
+            self.schedule_tab,
+            self.calendar_tab,
+            self.doctor_maint_tab,
+            self.settings_tab,
+            self.gaps_tab,
+            self.history_tab,
+        )
+
+    def _mark_all_widgets_dirty(self, exclude: Optional[QtWidgets.QWidget] = None) -> None:
+        for w in self._all_page_widgets():
+            if w is not exclude:
+                self._dirty_widgets.add(w)
+
+    def _refresh_widget(self, w: Optional[QtWidgets.QWidget]) -> None:
+        if w is not None and hasattr(w, "refresh"):
+            w.refresh()
+
     def _on_leave_state_changed(self) -> None:
         """Persist leave/lock edits without flickering hidden tabs."""
         self.save_current_state()
         self._update_status_badges()
-        self._dirty_tabs.update({2, 3, 4, 5})
+        self._mark_all_widgets_dirty(exclude=self.calendar_tab)
+        cur_w = self.tabs.currentWidget()
+        if cur_w is self.schedule_tab:
+            self._refresh_widget(cur_w)
+            self._dirty_widgets.discard(cur_w)
 
     def _on_maint_clinics_changed(self) -> None:
         """Persist doctor maintenance edits immediately without flickering hidden tabs."""
         self.save_current_state()
         self._update_status_badges()
-        self._dirty_tabs.update({0, 2, 3, 4, 5})
+        self._mark_all_widgets_dirty(exclude=self.doctor_maint_tab)
+        cur_w = self.tabs.currentWidget()
+        if cur_w is not None:
+            self._refresh_widget(cur_w)
+            self._dirty_widgets.discard(cur_w)
 
     def apply_manual_result(self, new_result: ScheduleResult) -> bool:
         """Persist manually edited/confirmed weekly schedule result and refresh all views."""
@@ -1018,12 +1075,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self.refresh_all()
             if hasattr(self, "gaps_tab"):
                 self.gaps_tab.refresh()
-                self._dirty_tabs.discard(3)
+                self._dirty_widgets.discard(self.gaps_tab)
             return False
         self.refresh_all()
         if hasattr(self, "gaps_tab"):
             self.gaps_tab.refresh()
-            self._dirty_tabs.discard(3)
+            self._dirty_widgets.discard(self.gaps_tab)
         return True
 
     def _adjacent_month_states(
@@ -1146,37 +1203,36 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_tab_changed(self, idx: int) -> None:
         c_idx = self.get_active_cycle_index()
-        if idx == 1 and hasattr(self.doctor_maint_tab, "set_active_cycle"):
+        w = self.tabs.widget(idx)
+        if w is self.schedule_tab and hasattr(self.schedule_tab, "set_active_cycle"):
+            try:
+                self.schedule_tab.set_active_cycle(c_idx)
+            except Exception:
+                pass
+        if w in self._dirty_widgets:
+            self._refresh_widget(w)
+            self._dirty_widgets.discard(w)
+        # Preserve selected date / cycle across tab switches
+        if w is self.calendar_tab and self._selected_date and hasattr(self.calendar_tab, "set_selected_date"):
+            cur_d = self.calendar_tab.get_selected_date() if hasattr(self.calendar_tab, "get_selected_date") else ""
+            if cur_d != self._selected_date:
+                self.calendar_tab.set_selected_date(self._selected_date)
+
+    def _on_settings_tab_changed(self, idx: int) -> None:
+        c_idx = self.get_active_cycle_index()
+        w = self.settings_tabs.widget(idx)
+        if w is self.doctor_maint_tab and hasattr(self.doctor_maint_tab, "set_active_cycle"):
             try:
                 if self.doctor_maint_tab.get_active_cycle() != c_idx:
                     self.doctor_maint_tab.set_active_cycle(c_idx, emit_signal=False)
             except Exception:
                 pass
-        elif idx == 2 and hasattr(self, "calendar_tab") and hasattr(self.schedule_tab, "set_active_cycle"):
-            try:
-                self.schedule_tab.set_active_cycle(c_idx)
-            except Exception:
-                pass
-        if idx in self._dirty_tabs:
-            self._refresh_tab(idx)
-            self._dirty_tabs.discard(idx)
-        # Preserve selected date / cycle across tab switches
-        if idx == 0 and self._selected_date and hasattr(self.calendar_tab, "set_selected_date"):
-            cur_d = self.calendar_tab.get_selected_date() if hasattr(self.calendar_tab, "get_selected_date") else ""
-            if cur_d != self._selected_date:
-                self.calendar_tab.set_selected_date(self._selected_date)
+        if w in self._dirty_widgets:
+            self._refresh_widget(w)
+            self._dirty_widgets.discard(w)
 
     def _refresh_tab(self, idx: int) -> None:
-        widgets = [
-            self.calendar_tab,
-            self.doctor_maint_tab,
-            self.schedule_tab,
-            self.gaps_tab,
-            self.settings_tab,
-            self.history_tab,
-        ]
-        if 0 <= idx < len(widgets):
-            widgets[idx].refresh()
+        self._refresh_widget(self.tabs.widget(idx))
 
     # ------------------------------------------------------------------
     # Multi-Month Switching & Pre-Creation (1-3+ Months Ahead)
@@ -1198,6 +1254,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.prev_result = self._deserialize_result(self.state.prev_result)
         next_cycle = target_cycle if target_cycle is not None else default_cycle_index_for_state(self.state)
         self._on_active_cycle_changed(next_cycle)
+        if hasattr(self, "schedule_tab"):
+            self.schedule_tab.clear_manual_undo_stack()
         self.refresh_all()
 
     def create_future_months(
@@ -1502,6 +1560,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.prev_result = prev_res
                 self.result = new_result
                 self._store_result(self.state, new_result, prev_res)
+                if hasattr(self, "schedule_tab"):
+                    self.schedule_tab.clear_manual_undo_stack()
                 self.save_current_state()
                 self.refresh_all()
         else:
@@ -1533,117 +1593,50 @@ class MainWindow(QtWidgets.QMainWindow):
             and set(new_result.target_week_keys).issubset(self._active_cycle_week_keys())
         )
         if not discarded and visible_scope and self._solve_show_popup and self.show_error_popup:
-            ov_alerts = list(getattr(new_result, "weekly_overflow_alerts", None) or [])
-            ov_notice_raw = str(getattr(new_result, "overflow_notice", "") or "").strip()
-            ov_block = _format_deduplicated_overflow_notice(ov_alerts, ov_notice_raw) if ov_alerts else ""
-            has_daily_ov = any(a.get("alert_kind") == "daily_surplus" for a in ov_alerts)
-            has_sf_ov = any(a.get("alert_kind") in ("shortfall", "cycle_shortfall") for a in ov_alerts)
-            if has_daily_ov and has_sf_ov:
-                ov_title = "⚠ 可排日人力過剩／診數不足：建議安排助理特休"
-            elif has_daily_ov:
-                ov_title = "⚠ 可排日人力過剩：建議提醒助理特休"
-            else:
-                ov_title = "⚠ 人力溢出／診數不足：建議安排助理特休"
-
-            if not new_result.has_incumbent:
-                conflict_preview = "\n".join(
-                    f"• {c.date} {c.target_label} {c.assistant_name}：{c.reason}"
-                    for c in new_result.conflicts[:5]
+            if new_result.has_incumbent:
+                msg = "AI 已完成初步排班，請開始人工微調，AI 不會介入。"
+                target_wks = set(new_result.target_week_keys or [])
+                in_scope_rows = [
+                    r for r in (new_result.weekly_quota_rows or [])
+                    if not target_wks or r.get("week_key") in target_wks
+                ]
+                has_under12 = any(
+                    bool(r.get("proviso_11_applied", False))
+                    or (
+                        r.get("required_clinics") == HARD_WEEKLY_CLINIC_CAP
+                        and int(r.get("actual_clinics", 0)) < HARD_WEEKLY_CLINIC_CAP
+                    )
+                    for r in in_scope_rows
                 )
-                conflict_block = f"\n\n偵測到鎖定／規則衝突（{len(new_result.conflicts)} 筆）：\n{conflict_preview}" if conflict_preview else ""
-                ov_section = f"\n\n{ov_block}" if ov_block else ""
-                if new_result.solve_mode == "formal":
-                    box = QtWidgets.QMessageBox(self)
-                    box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
-                    box.setWindowTitle(
-                        f"無法產生符合規則的正式班表 — {ov_title}"
-                        if ov_alerts
-                        else "無法產生符合規則的正式班表"
-                    )
-                    detail_msg = new_result.formal_status_message or new_result.status_label
-                    box.setText(
-                        f"{detail_msg}\n\n"
-                        f"求解狀態：{new_result.status_label}（無可行配置，空白班表非實排結果）。{conflict_block}{ov_section}\n\n"
-                        "是否執行「協調診斷試算」，僅放寬每週診次目標以量化每人每週差額並檢視衝突／缺口？"
-                    )
-                    btn_diag = box.addButton("🔍 執行協調診斷試算", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
-                    box.addButton("關閉", QtWidgets.QMessageBox.ButtonRole.RejectRole)
-                    box.setDefaultButton(btn_diag)
-                    box.exec()
-                    if box.clickedButton() == btn_diag:
-                        self.open_gaps_tab()
-                        QtCore.QTimer.singleShot(0, lambda: self.run_diagnostic_solve(show_popup=True))
-                else:
-                    self.open_gaps_tab()
-                    title_no_inc = (
-                        "協調診斷無可行解（硬限制衝突）"
-                        if new_result.status == "INFEASIBLE"
-                        else "排班求解逾時／尚無可行解"
-                    )
-                    if ov_alerts:
-                        title_no_inc += f" — {ov_title}"
-                    QtWidgets.QMessageBox.warning(
-                        self,
-                        title_no_inc,
-                        f"狀態：{new_result.status_label}\n"
-                        f"目前無可行配置（空白班表非實排結果），請先處理衝突或放寬條件後再試算。{conflict_block}{ov_section}",
-                    )
-            elif new_result.solve_mode == "formal" and not new_result.formal_passed:
+                has_neg_target = any(bool(r.get("negative_target", False)) for r in in_scope_rows)
+                if has_under12:
+                    msg += "\n\n⚠ 提示：人力過剩，部分助理本週 12 診未排滿（已放行，請人工微調）。"
+                if has_neg_target:
+                    msg += "\n\n⚠ 提示：部分助理因休假／國假折抵後小於 0（已歸 0 不排診），請人工處理。"
+                QtWidgets.QMessageBox.information(
+                    self,
+                    "排班完成",
+                    msg,
+                )
+            elif new_result.status == "CANCELLED":
+                pass
+            elif new_result.solve_mode == "formal":
                 box = QtWidgets.QMessageBox(self)
                 box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
-                box.setWindowTitle(
-                    f"無法產生符合規則的正式班表 — {ov_title}"
-                    if ov_alerts
-                    else "無法產生符合規則的正式班表"
-                )
-                detail_msg = new_result.formal_status_message or "無法產生符合規則的正式班表"
-                ov_section = f"\n\n{ov_block}" if ov_block else ""
-                box.setText(
-                    f"{detail_msg}\n\n"
-                    "所有硬限制（每週 12 診等式、排休、特休、資格、工時與鎖定）無法同時滿足。"
-                    f"{ov_section}\n\n"
-                    "是否立即執行「協調診斷試算」，僅放寬週診次目標以量化每人每週差額並查看缺口？"
-                )
+                box.setWindowTitle("無法產生符合規則的正式班表")
+                box.setText("嚴格正式規則下無法直接排滿，是否改以試算模式產生初步班表供人工微調？")
                 btn_diag = box.addButton("🔍 執行協調診斷試算", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
                 box.addButton("關閉", QtWidgets.QMessageBox.ButtonRole.RejectRole)
                 box.setDefaultButton(btn_diag)
                 box.exec()
                 if box.clickedButton() == btn_diag:
-                    self.open_gaps_tab()
                     QtCore.QTimer.singleShot(0, lambda: self.run_diagnostic_solve(show_popup=True))
-            elif new_result.is_diagnostic or new_result.solve_mode == "diagnostic":
-                self.open_gaps_tab()
-                body_diag = (
-                    f"狀態：無法產生符合規則的正式班表（協調診斷試算）\n"
-                    f"完整開診：{new_result.complete_clinics} / {new_result.total_clinics}\n"
-                    f"週目標差額筆數：{len(new_result.shortfall_rows)} ｜ 診次缺口數：{len(new_result.gaps)}\n\n"
-                    "已切換至「🚨 缺口與診斷協調」頁籤供 leader 檢視差額與調度。"
-                )
-                if ov_alerts:
-                    QtWidgets.QMessageBox.warning(
-                        self,
-                        ov_title,
-                        f"【協調診斷試算完成】\n{body_diag}\n\n{ov_block}",
-                    )
-                else:
-                    QtWidgets.QMessageBox.information(self, "協調診斷試算完成", body_diag)
             else:
-                mode_tag = "正式班表通過" if new_result.formal_passed else "試排試算完成（未經正式驗證）"
-                body_done = (
-                    f"【{mode_tag}】\n"
-                    f"月份：{solved_year} 年 {solved_month} 月\n"
-                    f"狀態：{new_result.status_label}\n"
-                    f"完整開診：{new_result.complete_clinics} / {new_result.total_clinics}\n"
-                    f"缺口數：{len(new_result.gaps)} ｜ 衝突數：{len(new_result.conflicts)}"
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "尚無可行初步班表",
+                    "目前條件下無法產生初步班表，請先檢查休假或門診衝突後再試。",
                 )
-                if ov_alerts:
-                    QtWidgets.QMessageBox.warning(
-                        self,
-                        ov_title,
-                        f"{body_done}\n\n{ov_block}",
-                    )
-                else:
-                    QtWidgets.QMessageBox.information(self, mode_tag, body_done)
 
         callbacks = list(self._solve_done_callbacks)
         self._solve_done_callbacks.clear()
@@ -1826,8 +1819,33 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         HolidayManagerDialog(self, self.state, lambda should_re: self._on_state_changed(should_re)).exec()
 
+    def open_settings_dialog(
+        self,
+        initial_tab: Optional[QtWidgets.QWidget] = None,
+        show_modal: bool = False,
+    ) -> QtWidgets.QDialog:
+        c_idx = self.get_active_cycle_index()
+        if hasattr(self.doctor_maint_tab, "set_active_cycle"):
+            try:
+                if self.doctor_maint_tab.get_active_cycle() != c_idx:
+                    self.doctor_maint_tab.set_active_cycle(c_idx, emit_signal=False)
+            except Exception:
+                pass
+        if initial_tab is not None and self.settings_tabs.indexOf(initial_tab) >= 0:
+            self.settings_tabs.setCurrentWidget(initial_tab)
+        cur_sw = self.settings_tabs.currentWidget()
+        self._refresh_widget(cur_sw)
+        self._dirty_widgets.discard(cur_sw)
+        if show_modal:
+            self.settings_dialog.exec()
+        else:
+            self.settings_dialog.show()
+            self.settings_dialog.raise_()
+            self.settings_dialog.activateWindow()
+        return self.settings_dialog
+
     def open_gaps_tab(self) -> None:
-        self.tabs.setCurrentWidget(self.gaps_tab)
+        self.open_settings_dialog(initial_tab=self.gaps_tab, show_modal=False)
 
     def _ensure_fresh_result_for_output(
         self, action_label: str, week_keys: Optional[list[str]] = None
@@ -2058,7 +2076,7 @@ class MainWindow(QtWidgets.QMainWindow):
         save_state(st, str(p))
         if finalized:
             self._sync_next_month_carryover(st)
-        self._dirty_tabs.add(5)
+        self._dirty_widgets.add(self.history_tab)
         return True
 
     def finalize_current_and_advance_next_month(
@@ -2138,7 +2156,7 @@ class MainWindow(QtWidgets.QMainWindow):
         title = f"牙科助理智慧排班 v{__version__} — 第 {c_idx} 週期 ({cs.month}/{cs.day}–{ce.month}/{ce.day} 四週變形)"
         self.setWindowTitle(f"牙科助理智慧排班系統 v{__version__} — 第 {c_idx} 週期 ({cs.month}/{cs.day}–{ce.month}/{ce.day} 四週變形)")
         self.title_lbl.setText(f"🦷 {title}")
-        self.demo_pill.setVisible(bool(self.state.is_demo_data or self.state.is_trial_demo_data))
+        self.demo_pill.setVisible(False)
 
         saved = list_saved_months(self.state_dir)
         self.month_cb.blockSignals(True)
@@ -2169,7 +2187,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._is_solving:
             self.optimality_badge.setText("⏳ 排班運算中...")
             self.optimality_badge.setStyleSheet(
-                f"background:{COLORS['primary_soft']}; color:{COLORS['primary']}; font-weight:700; padding:2px 8px; border-radius:4px;"
+                f"background:{COLORS['primary_soft']}; color:{COLORS['primary']}; font-weight:700; padding:2px 9px; border-radius:6px;"
             )
             return
 
@@ -2177,7 +2195,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if cycle_result is None:
             self.optimality_badge.setText("尚未排班（點擊「⚡ 正式排班」）")
             self.optimality_badge.setStyleSheet(
-                f"background:#E2E8F0; color:{COLORS['text_muted']}; font-weight:700; padding:2px 8px; border-radius:4px;"
+                f"background:{COLORS['bg']}; color:{COLORS['text_muted']}; font-weight:700; padding:2px 9px; border-radius:6px;"
             )
             self.summary_badge.setText("")
             self.diff_status_lbl.setText("")
@@ -2194,7 +2212,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 )
                 self.optimality_badge.setText(badge_txt)
                 self.optimality_badge.setStyleSheet(
-                    f"background:{COLORS['danger_soft']}; color:#991B1B; font-weight:700; padding:2px 8px; border-radius:4px;"
+                    f"background:{COLORS['danger_soft']}; color:#991B1B; font-weight:700; padding:2px 9px; border-radius:6px;"
                 )
                 self.summary_badge.setText(
                     f"舊版/未驗證結果：{r.complete_clinics}/{r.total_clinics} 診（禁止直接匯出）"
@@ -2227,7 +2245,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 badge_lbl += "（部分週次）"
             self.optimality_badge.setText(badge_lbl)
             self.optimality_badge.setStyleSheet(
-                f"background:{opt_bg}; color:{opt_fg}; font-weight:700; padding:2px 8px; border-radius:4px;"
+                f"background:{opt_bg}; color:{opt_fg}; font-weight:700; padding:2px 9px; border-radius:6px;"
             )
             cyc_quota_rows = [
                 row for row in r.weekly_quota_rows if row.get("week_key") in cyc_set
@@ -2254,11 +2272,23 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def refresh_all(self) -> None:
         self._update_status_badges()
-        cur_idx = self.tabs.currentIndex()
-        self._refresh_tab(cur_idx)
-        self._dirty_tabs = {i for i in range(self.tabs.count()) if i != cur_idx}
+        self._refresh_widget(self.schedule_tab)
+        self._refresh_widget(self.calendar_tab)
+        self._refresh_widget(self.doctor_maint_tab)
+        self._refresh_widget(self.gaps_tab)
+        self._mark_all_widgets_dirty(exclude=None)
+        self._dirty_widgets.discard(self.schedule_tab)
+        self._dirty_widgets.discard(self.calendar_tab)
+        self._dirty_widgets.discard(self.doctor_maint_tab)
+        self._dirty_widgets.discard(self.gaps_tab)
+        if self.settings_dialog.isVisible():
+            cur_sw = self.settings_tabs.currentWidget()
+            self._refresh_widget(cur_sw)
+            self._dirty_widgets.discard(cur_sw)
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        if hasattr(self, "settings_dialog") and self.settings_dialog.isVisible():
+            self.settings_dialog.close()
         self._hide_solve_wait_dialog()
         if self._solve_thread is not None and self._solve_thread.isRunning():
             self._closing_pending = True
@@ -2283,7 +2313,7 @@ def run_qt_app(
     show_splash: bool = True,
     require_start_click: bool = True,
     exec_loop: Optional[bool] = None,
-    use_guided_portal: bool = True,
+    use_guided_portal: bool = False,
 ) -> int:
     """Launch the cross-platform PySide6 native desktop application."""
     from app_startup import (
