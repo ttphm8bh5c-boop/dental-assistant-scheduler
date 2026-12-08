@@ -586,10 +586,24 @@ def _find_1630_handoff_pairs(day_tasks: list[_Task]) -> list[tuple[_Task, _Task]
     return list(zip(i_pm, k_pm))
 
 
-def _count_tasks_clinics(state: AppState, task_list: list[_Task]) -> int:
+def _count_tasks_clinics(
+    state: AppState,
+    task_list: list[_Task],
+    *,
+    combined_1630: Optional[bool] = None,
+) -> int:
     """Count clinic equivalents across `task_list` respecting `state.counting_rules` (duty retired -> never counted)."""
-    rules = _get_counting_rules(state)
-    combined_1630 = rules["handoff_1630_count_mode"] == "combined"
+    if not task_list:
+        return 0
+    if combined_1630 is None:
+        rules = _get_counting_rules(state)
+        combined_1630 = rules["handoff_1630_count_mode"] == "combined"
+
+    if not combined_1630:
+        return sum(1 for t in task_list if t.task_type == "clinic")
+
+    if len(task_list) == 1:
+        return 1 if task_list[0].task_type == "clinic" else 0
 
     total = 0
     by_date: dict[str, list[_Task]] = {}
@@ -598,8 +612,8 @@ def _count_tasks_clinics(state: AppState, task_list: list[_Task]) -> int:
             total += 1
         by_date.setdefault(t.date, []).append(t)
 
-    if combined_1630:
-        for d_tasks in by_date.values():
+    for d_tasks in by_date.values():
+        if len(d_tasks) >= 2:
             total -= len(_find_1630_handoff_pairs(d_tasks))
     return max(0, total)
 
@@ -2418,8 +2432,16 @@ def _build_weekly_and_cycle_summaries(
     ext_loads = _compute_sun_sat_external_loads(state, adjacent_states)
     active_assts = [a for a in state.active_assistants() if not a.is_trainee]
     proviso_enabled = bool(state.counting_rules.get("allow_surplus_11_proviso", True))
-    wk_metrics = _compute_week_supply_metrics(state, resolved_weeks, adjacent_states=adjacent_states)
+    combined_1630 = _get_counting_rules(state)["handoff_1630_count_mode"] == "combined"
+    quota_cache: dict[tuple[str, str], Any] = {}
+    wk_metrics = _compute_week_supply_metrics(
+        state,
+        resolved_weeks,
+        adjacent_states=adjacent_states,
+        quota_cache=quota_cache,
+    )
     severe_surplus_weeks = {wk for wk, m in wk_metrics.items() if m["is_severe_surplus"]}
+    wk_dates_map = {wk: week_dates_sun_sat(wk) for wk in resolved_weeks}
 
     tasks_by_asst_wk: dict[tuple[str, str], list[_Task]] = {}
     tasks_by_asst_date: dict[tuple[str, str], list[_Task]] = {}
@@ -2440,24 +2462,26 @@ def _build_weekly_and_cycle_summaries(
 
     for asst in active_assts:
         for wk in resolved_weeks:
-            quota = compute_assistant_week_quota(state, asst, wk, adjacent_states=adjacent_states)
+            quota = quota_cache.get((asst.name, wk))
+            if quota is None:
+                quota = compute_assistant_week_quota(state, asst, wk, adjacent_states=adjacent_states)
+            wk_dates = wk_dates_map[wk]
             ext_c, ext_min = ext_loads.get((asst.name, wk), (0, 0))
-            actual_clinics = sum(
-                _count_tasks_clinics(
-                    state,
-                    tasks_by_asst_date.get((asst.name, d_str), [])
-                    + ext_tasks_by_asst_date.get((asst.name, d_str), []),
-                )
-                for d_str in week_dates_sun_sat(wk)
-            )
-            in_state_clinics = max(0, actual_clinics - ext_c)
-
+            actual_clinics = 0
             inc_wk_min = 0
-            for d_str in week_dates_sun_sat(wk):
-                ext_d = ext_tasks_by_asst_date.get((asst.name, d_str), [])
+            for d_str in wk_dates:
                 loc_d = tasks_by_asst_date.get((asst.name, d_str), [])
-                if loc_d:
-                    inc_wk_min += max(0, _task_union_minutes(loc_d + ext_d) - _task_union_minutes(ext_d))
+                ext_d = ext_tasks_by_asst_date.get((asst.name, d_str), [])
+                if loc_d or ext_d:
+                    day_tasks = loc_d + ext_d if (loc_d and ext_d) else (loc_d or ext_d)
+                    actual_clinics += _count_tasks_clinics(
+                        state,
+                        day_tasks,
+                        combined_1630=combined_1630,
+                    )
+                    if loc_d:
+                        inc_wk_min += max(0, _task_union_minutes(day_tasks) - _task_union_minutes(ext_d))
+            in_state_clinics = max(0, actual_clinics - ext_c)
             worked_hours = round((inc_wk_min + ext_min) / 60.0, 2)
             total_counted = actual_clinics + quota.annual_credit + quota.holiday_credit
             delta = actual_clinics - quota.required_clinics
@@ -2615,32 +2639,57 @@ def _max_eligible_clinics_on_day(
     d_str: str,
     day_open_clinics: list[ClinicSession],
     ext_day_clinics: list[_Task],
+    *,
+    day_unavails: Optional[list[Any]] = None,
+    qual_docs: Optional[set[str]] = None,
+    parsed_clinics: Optional[list[tuple[ClinicSession, str, int, int]]] = None,
+    combined_1630: Optional[bool] = None,
+    is_weekday_ok: Optional[bool] = None,
 ) -> int:
     """Return exact maximum clinic count `asst` can legally take on `d_str` (honoring overlap, 9h union, and 16:30 counting)."""
     eff_d_max_min = int(round(state.effective_daily_max_hours(asst) * 60))
-    if dt.date.fromisoformat(d_str).weekday() >= 6:
+    if is_weekday_ok is None:
+        if dt.date.fromisoformat(d_str).weekday() >= 6:
+            return 0
+    elif not is_weekday_ok:
         return 0
-    if is_assistant_off_on_date(state, asst.name, d_str):
-        return _count_tasks_clinics(state, ext_day_clinics)
+    if day_unavails is not None:
+        is_off = (
+            d_str in asst.scheduled_off_dates
+            or d_str in asst.annual_leave_dates
+            or any(u.scope == "ALL_DAY" for u in day_unavails)
+        )
+    else:
+        is_off = is_assistant_off_on_date(state, asst.name, d_str)
+    if is_off:
+        return _count_tasks_clinics(state, ext_day_clinics, combined_1630=combined_1630)
 
-    qual_docs = {normalize_doctor_code(d) for d in asst.qualified_doctors}
+    if qual_docs is None:
+        qual_docs = {normalize_doctor_code(d) for d in asst.qualified_doctors}
+    unavail_list = (
+        day_unavails
+        if day_unavails is not None
+        else [u for u in state.unavailabilities if u.assistant_name == asst.name and u.date == d_str]
+    )
+    clinic_items = (
+        parsed_clinics
+        if parsed_clinics is not None
+        else [
+            (c, normalize_doctor_code(c.doctor_code), hhmm_to_min(c.start_time), hhmm_to_min(c.end_time))
+            for c in day_open_clinics
+        ]
+    )
     # Deduplicate candidate local clinics by (start_min, end_min, is_i_1630, is_k_1630)
     buckets: dict[tuple[int, int, bool, bool], _Task] = {}
-    for c in day_open_clinics:
+    wk_idx = week_index_for_date(d_str)
+    for c, doc_c, s_m, e_m in clinic_items:
         if not asst.can_work_period(c.period):
             continue
-        doc_c = normalize_doctor_code(c.doctor_code)
         if doc_c not in qual_docs:
             continue
-        if any(
-            u.assistant_name == asst.name
-            and u.date == d_str
-            and u.overlaps_interval(c.start_time, c.end_time)
-            for u in state.unavailabilities
-        ):
+        if unavail_list and any(u.overlaps_interval(c.start_time, c.end_time) for u in unavail_list):
             continue
-        s_m, e_m = hhmm_to_min(c.start_time), hhmm_to_min(c.end_time)
-        if any(intervals_overlap(s_m, e_m, et.start_min, et.end_min) for et in ext_day_clinics):
+        if ext_day_clinics and any(intervals_overlap(s_m, e_m, et.start_min, et.end_min) for et in ext_day_clinics):
             continue
         is_i_1630 = doc_c == "I" and c.period == "PM" and c.end_time == "16:30"
         is_k_1630 = doc_c == "K" and c.period == "PM" and c.start_time == "16:30"
@@ -2651,7 +2700,7 @@ def _max_eligible_clinics_on_day(
                 task_type="clinic",
                 date=d_str,
                 period=c.period,
-                week=week_index_for_date(d_str),
+                week=wk_idx,
                 start_time=c.start_time,
                 end_time=c.end_time,
                 start_min=s_m,
@@ -2663,14 +2712,26 @@ def _max_eligible_clinics_on_day(
 
     cands = sorted(buckets.values(), key=lambda t: (t.end_min, t.start_min))
     if not cands:
-        return _count_tasks_clinics(state, ext_day_clinics)
+        return _count_tasks_clinics(state, ext_day_clinics, combined_1630=combined_1630)
+
+    # Fast short-circuit: when candidates are pairwise non-overlapping and their union with
+    # external clinics fits within eff_d_max_min, taking all candidates is guaranteed optimal
+    # because _count_tasks_clinics is monotonically non-decreasing.
+    if all(cands[i].start_min >= cands[i - 1].end_min for i in range(1, len(cands))):
+        all_tasks = ext_day_clinics + cands if ext_day_clinics else cands
+        if _task_union_minutes(all_tasks) <= eff_d_max_min:
+            return _count_tasks_clinics(state, all_tasks, combined_1630=combined_1630)
 
     if len(cands) <= 10:
-        best = _count_tasks_clinics(state, ext_day_clinics)
+        best = _count_tasks_clinics(state, ext_day_clinics, combined_1630=combined_1630)
 
         def _dfs(idx: int, chosen: list[_Task]) -> None:
             nonlocal best
-            cnt = _count_tasks_clinics(state, ext_day_clinics + chosen)
+            cnt = _count_tasks_clinics(
+                state,
+                ext_day_clinics + chosen if ext_day_clinics else chosen,
+                combined_1630=combined_1630,
+            )
             if cnt > best:
                 best = cnt
             if idx >= len(cands):
@@ -2679,7 +2740,8 @@ def _max_eligible_clinics_on_day(
                 cand = cands[nxt]
                 if any(intervals_overlap(cand.start_min, cand.end_min, ch.start_min, ch.end_min) for ch in chosen):
                     continue
-                if _task_union_minutes(ext_day_clinics + chosen + [cand]) > eff_d_max_min:
+                next_tasks = ext_day_clinics + chosen + [cand] if ext_day_clinics else chosen + [cand]
+                if _task_union_minutes(next_tasks) > eff_d_max_min:
                     continue
                 chosen.append(cand)
                 _dfs(nxt + 1, chosen)
@@ -2693,10 +2755,15 @@ def _max_eligible_clinics_on_day(
     for cand in cands:
         if any(intervals_overlap(cand.start_min, cand.end_min, ch.start_min, ch.end_min) for ch in chosen_g):
             continue
-        if _task_union_minutes(ext_day_clinics + chosen_g + [cand]) > eff_d_max_min:
+        next_tasks = ext_day_clinics + chosen_g + [cand] if ext_day_clinics else chosen_g + [cand]
+        if _task_union_minutes(next_tasks) > eff_d_max_min:
             continue
         chosen_g.append(cand)
-    return _count_tasks_clinics(state, ext_day_clinics + chosen_g)
+    return _count_tasks_clinics(
+        state,
+        ext_day_clinics + chosen_g if ext_day_clinics else chosen_g,
+        combined_1630=combined_1630,
+    )
 
 
 def _is_severe_surplus_week(
@@ -2714,6 +2781,8 @@ def _compute_week_supply_metrics(
     state: AppState,
     target_week_keys: Optional[Iterable[Union[dt.date, str]]],
     adjacent_states: Optional[list[AppState]] = None,
+    *,
+    quota_cache: Optional[dict[tuple[str, str], Any]] = None,
 ) -> dict[str, dict[str, Any]]:
     """Compute per-complete-week clinic supply, assistant quota demand, cancelled clinics, and unfillable deficits."""
     raw_weeks = (
@@ -2727,37 +2796,47 @@ def _compute_week_supply_metrics(
         return {}
 
     ext_tasks_by_asst_date = _collect_external_tasks_by_asst_date(state, adjacent_states)
-    active_clinics_all = [
-        c for c in state.active_clinics() if is_clinic_slot_allowed(c.date, c.period)[0]
-    ]
+    combined_1630 = _get_counting_rules(state)["handoff_1630_count_mode"] == "combined"
+
+    active_clinics_by_date: dict[str, list[ClinicSession]] = {}
+    parsed_clinics_by_date: dict[str, list[tuple[ClinicSession, str, int, int]]] = {}
+    for c in state.active_clinics():
+        if is_clinic_slot_allowed(c.date, c.period)[0]:
+            active_clinics_by_date.setdefault(c.date, []).append(c)
+            parsed_clinics_by_date.setdefault(c.date, []).append(
+                (c, normalize_doctor_code(c.doctor_code), hhmm_to_min(c.start_time), hhmm_to_min(c.end_time))
+            )
+
+    cancelled_by_date: dict[str, list[ClinicSession]] = {}
+    for c in state.clinics:
+        if c.cancelled:
+            cancelled_by_date.setdefault(c.date, []).append(c)
+        else:
+            doc_code = normalize_doctor_code(c.doctor_code)
+            if doc_code in state.doctor_rules and not state.doctor_rules[doc_code].active:
+                cancelled_by_date.setdefault(c.date, []).append(c)
+
+    unavail_by_asst_date: dict[tuple[str, str], list[Any]] = {}
+    for u in state.unavailabilities:
+        unavail_by_asst_date.setdefault((u.assistant_name, u.date), []).append(u)
+
+    qual_docs_by_asst: dict[str, set[str]] = {
+        a.name: {normalize_doctor_code(d) for d in a.qualified_doctors}
+        for a in active_assts
+    }
     metrics_by_wk: dict[str, dict[str, Any]] = {}
 
     for wk in complete_weeks:
         wk_dates = week_dates_sun_sat(wk)
-        wk_date_set = set(wk_dates)
-        wk_active_clinics = [c for c in active_clinics_all if c.date in wk_date_set]
+        mon_sat = week_workdates_mon_sat(wk)
+        wk_active_clinics = [c for d_str in wk_dates for c in active_clinics_by_date.get(d_str, ())]
         active_clinic_count = len(wk_active_clinics)
         total_min_slots = sum(c.min_staff for c in wk_active_clinics)
         total_desired_slots = sum(c.effective_desired_staff for c in wk_active_clinics)
 
-        cancelled_clinics = [
-            c
-            for c in state.clinics
-            if c.date in wk_date_set
-            and (
-                c.cancelled
-                or (
-                    normalize_doctor_code(c.doctor_code) in state.doctor_rules
-                    and not state.doctor_rules[normalize_doctor_code(c.doctor_code)].active
-                )
-            )
-        ]
+        cancelled_clinics = [c for d_str in wk_dates for c in cancelled_by_date.get(d_str, ())]
         cancelled_clinic_count = len(cancelled_clinics)
         cancelled_doctors = sorted({normalize_doctor_code(c.doctor_code) for c in cancelled_clinics})
-
-        clinics_by_date: dict[str, list[ClinicSession]] = {}
-        for c in wk_active_clinics:
-            clinics_by_date.setdefault(c.date, []).append(c)
 
         total_required_clinics = 0
         unfillable_clinics = 0
@@ -2766,20 +2845,31 @@ def _compute_week_supply_metrics(
 
         for asst in active_assts:
             quota = compute_assistant_week_quota(state, asst, wk, adjacent_states=adjacent_states)
+            if quota_cache is not None:
+                quota_cache[(asst.name, wk)] = quota
             req = max(0, quota.required_clinics)
             total_required_clinics += req
-            mon_sat = week_workdates_mon_sat(wk)
             max_work_days = max_work_days_for_week(state, asst, wk)
+            qual_docs = qual_docs_by_asst[asst.name]
             ext_day_caps: list[int] = []
             local_day_caps: list[int] = []
             for d_str in mon_sat:
                 ext_d = [
                     et
-                    for et in ext_tasks_by_asst_date.get((asst.name, d_str), [])
+                    for et in ext_tasks_by_asst_date.get((asst.name, d_str), ())
                     if et.task_type == "clinic"
                 ]
                 cap_d = _max_eligible_clinics_on_day(
-                    state, asst, d_str, clinics_by_date.get(d_str, []), ext_d
+                    state,
+                    asst,
+                    d_str,
+                    active_clinics_by_date.get(d_str, []),
+                    ext_d,
+                    day_unavails=unavail_by_asst_date.get((asst.name, d_str), []),
+                    qual_docs=qual_docs,
+                    parsed_clinics=parsed_clinics_by_date.get(d_str, []),
+                    combined_1630=combined_1630,
+                    is_weekday_ok=True,
                 )
                 if ext_d:
                     ext_day_caps.append(cap_d)
@@ -3371,6 +3461,18 @@ def compute_shortfall_totals(
     return total_clinics, row_count
 
 
+def compute_gap_shortage_totals(
+    gaps: Iterable[GapRecord],
+) -> tuple[int, int]:
+    """Return `(gap_clinic_count, missing_headcount_sum)` without conflating gap count with headcount."""
+    gaps_list = list(gaps or [])
+    headcount = sum(
+        max(int(g.short_min), int(g.short_indep), int(g.short_desig), int(g.short_role))
+        for g in gaps_list
+    )
+    return len(gaps_list), headcount
+
+
 def compute_schedule_summaries(
     state: AppState,
     result: Optional[Union[ScheduleResult, dict[str, Any]]] = None,
@@ -3419,9 +3521,18 @@ def evaluate_manual_clinic_assignment(
             "is_assigned": False,
             "hard_errors": [msg],
             "soft_warnings": [],
+            "leave_errors": [],
+            "non_leave_hard_errors": [msg],
+            "absolute_hard_errors": [msg],
+            "overridable_rule_errors": [],
             "warnings": [msg],
             "hard_blocked": True,
+            "manual_blocked": True,
             "can_add": False,
+            "needs_leave_release": False,
+            "leave_release_info": None,
+            "category": "blocked",
+            "category_label": "不可指派",
         }
     if not asst.active or asst.archived:
         msg = (
@@ -3433,9 +3544,18 @@ def evaluate_manual_clinic_assignment(
             "is_assigned": False,
             "hard_errors": [msg],
             "soft_warnings": [],
+            "leave_errors": [],
+            "non_leave_hard_errors": [msg],
+            "absolute_hard_errors": [msg],
+            "overridable_rule_errors": [],
             "warnings": [msg],
             "hard_blocked": True,
+            "manual_blocked": True,
             "can_add": False,
+            "needs_leave_release": False,
+            "leave_release_info": None,
+            "category": "blocked",
+            "category_label": "不可指派",
         }
 
     ca = current_assignments or {}
@@ -3455,46 +3575,48 @@ def evaluate_manual_clinic_assignment(
         solve_mode="trial",
     )
 
-    hard_errors: list[str] = []
+    leave_errors: list[str] = []
+    absolute_hard_errors: list[str] = []
+    overridable_rule_errors: list[str] = []
     soft_warnings: list[str] = []
 
     if not ev["slot_allowed"]:
-        hard_errors.append(ev["slot_reason"])
+        absolute_hard_errors.append(ev["slot_reason"])
     if not ev["qualified"]:
         if not asst.can_work_period(target.period):
             p_zh = PERIOD_LABELS.get(target.period, target.period)
-            hard_errors.append(f"{assistant_name} 已設定不上{p_zh}（{target.period}）")
+            overridable_rule_errors.append(f"{assistant_name} 已設定不上{p_zh}（{target.period}）")
         elif target.task_type == "clinic":
-            hard_errors.append(
+            overridable_rule_errors.append(
                 f"{assistant_name} 未具備 {format_doctor_display(target.doctor_code or '')} 跟診資格"
             )
         else:
             role_zh = ROLE_TYPE_LABELS.get(target.role_type or "", "該職務")
-            hard_errors.append(f"{assistant_name} 未具備{role_zh}資格")
+            overridable_rule_errors.append(f"{assistant_name} 未具備{role_zh}資格")
     if ev["whole_day_leave"] is not None:
-        hard_errors.append(f"與{ev['whole_day_leave']}衝突：{target.date} 全天禁止指派")
+        leave_errors.append(f"與{ev['whole_day_leave']}衝突：{target.date} 全天禁止指派")
     for u in ev["leaves"]:
         scope_label = "全天" if u.scope == "ALL_DAY" else f"{u.scope} {u.start_time}-{u.end_time}"
-        hard_errors.append(f"與請假衝突：{u.date} {scope_label}")
+        leave_errors.append(f"與請假衝突：{u.date} {scope_label}")
     for other in ev["overlapping"]:
-        hard_errors.append(
+        overridable_rule_errors.append(
             f"時段重疊：{other.target_label} ({other.start_time}-{other.end_time})"
         )
     if ev["over_day_clinics"] > 0:
-        hard_errors.append(
+        overridable_rule_errors.append(
             f"超過當日診數上限：合計 {ev['new_day_clinics']} 診 > {ev['daily_clinic_cap']} 診"
         )
     if ev["over_day_min"] > 0:
-        hard_errors.append(
+        overridable_rule_errors.append(
             f"超過當日工時上限：合計 {ev['new_day_min'] / 60:.1f}h > {ev['eff_daily_max_hours']:.1f}h"
         )
     if ev["over_week_min"] > 0:
-        hard_errors.append(
+        overridable_rule_errors.append(
             f"超過當週工時上限（{format_week_label(ev['week_key'], include_cycle=False)}）：合計 {ev['new_week_min'] / 60:.1f}h > {ev['eff_weekly_max_hours']:.1f}h"
         )
     if ev["over_hard_week_clinics"] > 0:
         hol_tag = "（國定假日週）" if ev["is_holiday_week"] else ""
-        hard_errors.append(
+        overridable_rule_errors.append(
             f"超過當週診數硬上限{hol_tag}（{format_week_label(ev['week_key'], include_cycle=False)}）：合計 {ev['new_week_clinics']} 診 > {ev['ceiling_week_clinic_cap']} 診"
         )
     elif ev["over_week_clinics"] > 0:
@@ -3502,14 +3624,52 @@ def evaluate_manual_clinic_assignment(
             f"加派後超過個人週目標上限（{format_week_label(ev['week_key'], include_cycle=False)}）：合計 {ev['new_week_clinics']} 診（目標上限 {ev['week_clinic_cap']} 診）"
         )
 
+    non_leave_hard_errors = absolute_hard_errors + overridable_rule_errors
+    hard_errors = non_leave_hard_errors + leave_errors
+    needs_leave_release = bool(leave_errors) and (not bool(absolute_hard_errors))
+    leave_release_info = (
+        {
+            "date": target.date,
+            "whole_day_leave": ev["whole_day_leave"],
+            "has_scheduled_off": target.date in asst.scheduled_off_dates,
+            "has_annual_leave": target.date in asst.annual_leave_dates,
+            "unavailability_ids": [u.id for u in ev["leaves"]],
+        }
+        if needs_leave_release
+        else None
+    )
+    if absolute_hard_errors:
+        category = "blocked"
+    elif needs_leave_release:
+        category = "coordinate_leave"
+    elif overridable_rule_errors or soft_warnings:
+        category = "coordinate_now"
+    else:
+        category = "available"
+    category_label = {
+        "available": "可直接補位",
+        "coordinate_now": "規則提醒（仍可排入）",
+        "coordinate_leave": "需先解除請假",
+        "blocked": "不可指派",
+    }[category]
+
     all_warnings = hard_errors + soft_warnings
     return {
         "is_assigned": assistant_name in ca.get(clinic_id, []),
         "hard_errors": hard_errors,
         "soft_warnings": soft_warnings,
+        "leave_errors": leave_errors,
+        "non_leave_hard_errors": non_leave_hard_errors,
+        "absolute_hard_errors": absolute_hard_errors,
+        "overridable_rule_errors": overridable_rule_errors,
         "warnings": all_warnings,
         "hard_blocked": bool(hard_errors),
+        "manual_blocked": bool(absolute_hard_errors),
         "can_add": (assistant_name not in ca.get(clinic_id, [])) and (not hard_errors),
+        "needs_leave_release": needs_leave_release,
+        "leave_release_info": leave_release_info,
+        "category": category,
+        "category_label": category_label,
     }
 
 
@@ -3548,6 +3708,18 @@ def suggest_manual_clinics_for_assistant(
         if is_assigned:
             warnings: list[str] = []
             hard_blocked = False
+            ev_man: dict[str, Any] = {
+                "hard_errors": [],
+                "soft_warnings": [],
+                "leave_errors": [],
+                "non_leave_hard_errors": [],
+                "absolute_hard_errors": [],
+                "overridable_rule_errors": [],
+                "needs_leave_release": False,
+                "leave_release_info": None,
+                "category": "available",
+                "category_label": "已排此診",
+            }
         else:
             ev_man = evaluate_manual_clinic_assignment(
                 state,
@@ -3578,7 +3750,18 @@ def suggest_manual_clinics_for_assistant(
                 "is_assigned": is_assigned,
                 "warnings": warnings,
                 "hard_blocked": hard_blocked,
+                "manual_blocked": bool(ev_man.get("manual_blocked", False)),
                 "can_add": (not is_assigned) and (not hard_blocked),
+                "hard_errors": list(ev_man["hard_errors"]),
+                "soft_warnings": list(ev_man["soft_warnings"]),
+                "leave_errors": list(ev_man["leave_errors"]),
+                "non_leave_hard_errors": list(ev_man["non_leave_hard_errors"]),
+                "absolute_hard_errors": list(ev_man.get("absolute_hard_errors", [])),
+                "overridable_rule_errors": list(ev_man.get("overridable_rule_errors", [])),
+                "needs_leave_release": bool(ev_man["needs_leave_release"]),
+                "leave_release_info": ev_man["leave_release_info"],
+                "category": ev_man["category"],
+                "category_label": ev_man["category_label"],
             }
         )
 

@@ -560,6 +560,23 @@ def cycle_date_range(cycle_idx: int) -> tuple[dt.date, dt.date]:
     return (start, start + dt.timedelta(days=27))
 
 
+def format_cycle_date_range(cycle_idx: int) -> str:
+    """Format 4-week cycle range as `YYYY/M/D–YYYY/M/D` (with end year when cross-year)."""
+    cs, ce = cycle_date_range(cycle_idx)
+    if cs.year != ce.year:
+        return f"{cs.year}/{cs.month}/{cs.day}–{ce.year}/{ce.month}/{ce.day}"
+    return f"{cs.year}/{cs.month}/{cs.day}–{ce.month}/{ce.day}"
+
+
+def format_week_date_range(wk: Union[dt.date, str]) -> str:
+    """Format Sun-Sat week range as `YYYY/M/D–YYYY/M/D` (with end year when cross-year)."""
+    ws = week_start_sunday(wk)
+    we = week_end_saturday(ws)
+    if ws.year != we.year:
+        return f"{ws.year}/{ws.month}/{ws.day}–{we.year}/{we.month}/{we.day}"
+    return f"{ws.year}/{ws.month}/{ws.day}–{we.month}/{we.day}"
+
+
 def weeks_in_cycle(cycle_idx: int) -> list[str]:
     """Return the 4 canonical Sunday `week_key` strings belonging to `cycle_idx`."""
     start, _ = cycle_date_range(cycle_idx)
@@ -935,7 +952,7 @@ class DoctorRule:
         times = self.default_times.get(period, list(DEFAULT_PERIOD_TIMES[period]))
         return str(times[0]), str(times[1])
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, copy_nested: bool = True) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
@@ -1006,7 +1023,7 @@ class ClinicSession:
     def effective_desired_staff(self) -> int:
         return max(self.min_staff, self.desired_staff) + max(0, self.extra_support)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, copy_nested: bool = True) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
@@ -1078,7 +1095,7 @@ class RoleRule:
     def duration_min(self) -> int:
         return duration_minutes(self.start_time, self.end_time)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, copy_nested: bool = True) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
@@ -1109,7 +1126,7 @@ class RoleSlotOverride:
     required_count: Optional[int] = None
     locked_assistants: list[str] = field(default_factory=list)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, copy_nested: bool = True) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
@@ -1192,7 +1209,7 @@ class Assistant:
             return bool(self.can_evening)
         return True
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, copy_nested: bool = True) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
@@ -1257,7 +1274,7 @@ class Unavailability:
             return True
         return intervals_overlap(self.start_time, self.end_time, start_time, end_time)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, copy_nested: bool = True) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
@@ -1694,7 +1711,7 @@ class AppState:
                     locks.append(name)
         return locks
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, copy_nested: bool = True) -> dict[str, Any]:
         sync_national_holidays(self)
         return {
             "schema_version": int(self.schema_version),
@@ -1730,12 +1747,12 @@ class AppState:
                 if v
             },
             "counting_rules": _normalize_counting_rules(self.counting_rules),
-            "legacy_counter_records": copy.deepcopy(self.legacy_counter_records),
-            "imported_duty_slots": copy.deepcopy(self.imported_duty_slots),
-            "snapshots": copy.deepcopy(self.snapshots),
-            "last_result": copy.deepcopy(self.last_result),
-            "prev_result": copy.deepcopy(self.prev_result),
-            "cycle_results": copy.deepcopy(self.cycle_results),
+            "legacy_counter_records": copy.deepcopy(self.legacy_counter_records) if copy_nested else self.legacy_counter_records,
+            "imported_duty_slots": copy.deepcopy(self.imported_duty_slots) if copy_nested else self.imported_duty_slots,
+            "snapshots": copy.deepcopy(self.snapshots) if copy_nested else self.snapshots,
+            "last_result": copy.deepcopy(self.last_result) if copy_nested else self.last_result,
+            "prev_result": copy.deepcopy(self.prev_result) if copy_nested else self.prev_result,
+            "cycle_results": copy.deepcopy(self.cycle_results) if copy_nested else self.cycle_results,
             "finalized": self.finalized,
             "finalized_at": self.finalized_at,
             "carryover_balance": {str(k): float(v) for k, v in self.carryover_balance.items()},
@@ -1745,7 +1762,11 @@ class AppState:
             "national_holidays": list(self.national_holidays),
             "holiday_weekly_clinic_cap": int(self.holiday_weekly_clinic_cap),
             "holidays_confirmed": bool(self.holidays_confirmed),
-            "approved_overtime_exceptions": copy.deepcopy(self.approved_overtime_exceptions),
+            "approved_overtime_exceptions": (
+                copy.deepcopy(self.approved_overtime_exceptions)
+                if copy_nested
+                else self.approved_overtime_exceptions
+            ),
             "weekly_no_off_overrides": {k: list(v) for k, v in self.weekly_no_off_overrides.items() if v},
             "leader_pin": self.leader_pin,
         }
@@ -2777,8 +2798,10 @@ def save_state(state: AppState, path: Union[str, Path] = DEFAULT_STATE_PATH) -> 
     file_path = Path(path)
     file_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = file_path.with_suffix(file_path.suffix + ".tmp")
-    with tmp_path.open("w", encoding="utf-8") as f:
-        json.dump(state.to_dict(), f, ensure_ascii=False, indent=2)
+    tmp_path.write_text(
+        json.dumps(state.to_dict(copy_nested=False), ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
     tmp_path.replace(file_path)
     return file_path
 
@@ -4540,7 +4563,7 @@ class WeekQuota:
     base_target: int = HARD_WEEKLY_CLINIC_CAP
     no_off_override: bool = False
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, copy_nested: bool = True) -> dict[str, Any]:
         return asdict(self)
 
 
@@ -4750,9 +4773,14 @@ def compute_assistant_week_quota(
     )
 
 
+def default_cycle_index_for_ym(year: int, month: int) -> int:
+    """Return the canonical 4-week cycle index containing day 1 of `(year, month)`."""
+    return cycle_index_for_date(dt.date(int(year), int(month), 1))
+
+
 def default_cycle_index_for_state(state: AppState) -> int:
     """Return the canonical 4-week cycle index containing day 1 of `state`."""
-    return cycle_index_for_date(dt.date(int(state.year), int(state.month), 1))
+    return default_cycle_index_for_ym(state.year, state.month)
 
 
 def default_target_week_keys(state: AppState) -> list[str]:
@@ -4862,7 +4890,7 @@ class ValidationIssue:
     week_key: str = ""
     date: str = ""
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, copy_nested: bool = True) -> dict[str, Any]:
         return asdict(self)
 
 
@@ -4878,7 +4906,7 @@ class ScheduleValidationResult:
     unconfirmed_counting_rules: list[dict[str, str]] = field(default_factory=list)
     issues: list[ValidationIssue] = field(default_factory=list)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, copy_nested: bool = True) -> dict[str, Any]:
         return {
             "is_valid": self.is_valid,
             "can_trial_solve": self.can_trial_solve,

@@ -7903,6 +7903,7 @@ class TestFourWeekScopeRegression(unittest.TestCase):
                 # Mon(3), Tue(5 - busiest!), Wed(2), Thu(2), Fri(2), Sat(0 closed)
                 # Initial shortfalls: Aria short 5, Nora short 1 (total = 6), Mia already full (0 short).
                 st = win.state
+                st.counting_rules["allow_surplus_11_proviso"] = False
                 st.clinics = []
                 st.confirmed_closed_dates = []
                 st.pending_dates = [
@@ -8018,99 +8019,102 @@ class TestFourWeekScopeRegression(unittest.TestCase):
                 self.assertEqual(clean_add[0]["clinic_id"], "2027-01-05_AM_N")
                 self.assertEqual(clean_add[0]["day_clinic_count"], 5)
 
-                dlg = win.schedule_tab.open_manual_fill_dialog("Aria", "2027-01-03", show_modal=False)
-                self.assertIsNotNone(dlg)
-                self.assertTrue(hasattr(win.schedule_tab, "btn_manual_fill"))
+                self.assertFalse(hasattr(win.schedule_tab, "btn_manual_fill"))
+                self.assertFalse(hasattr(win.schedule_tab, "open_manual_fill_dialog"))
+                self.assertFalse(hasattr(win.schedule_tab, "btn_open_gaps_from_sidebar"))
                 self.assertFalse(hasattr(win.schedule_tab, "btn_manual_print"))
                 self.assertFalse(hasattr(win.schedule_tab, "btn_print_preview"))
-                self.assertFalse(hasattr(dlg, "btn_confirm_print"))
+
+                # Fill 5 shifts for Aria via ManualClinicCellEditorDialog
+                added_ids: list[str] = []
+                first_cid = clean_add[0]["clinic_id"]
+                for _step_idx in range(5):
+                    cur_cands = suggest_manual_clinics_for_assistant(st, win.result, "Aria", "2027-01-03")
+                    next_pick = next(c for c in cur_cands if c["can_add"])
+                    c_dlg = win.schedule_tab.open_clinic_cell_editor(next_pick["clinic_id"], show_modal=False)
+                    self.assertIsNotNone(c_dlg)
+                    try:
+                        c_dlg.add_assistant("Aria")
+                    finally:
+                        c_dlg.close()
+                        c_dlg.deleteLater()
+                    added_ids.append(next_pick["clinic_id"])
+
+                # Now Aria has 12/12 (0 short); Nora still short 1!
+                self.assertEqual(win.result.solve_mode, "manual")
+                self.assertEqual(check_result_freshness(win.state, win.result)[0], "fresh")
+
+                # In ScheduleTab, Aria (delta==0) disappeared automatically; Nora stays visible!
+                wk_order_after5 = [wk_tbl.item(r, 0).text() for r in range(wk_tbl.rowCount())]
+                self.assertEqual(wk_order_after5, ["Nora"])
+                win.schedule_tab.chk_show_met_quota.setChecked(True)
+                app.processEvents()
+                self.assertEqual(
+                    [wk_tbl.item(r, 0).text() for r in range(wk_tbl.rowCount())],
+                    ["Nora", "Aria", "Mia"],
+                )
+                win.schedule_tab.chk_show_met_quota.setChecked(False)
+                app.processEvents()
+
+                # In GapsTab, Aria automatically DISAPPEARED from 表2 & the filled clinic gap disappeared from 表1!
+                gt_names_after5 = [
+                    win.gaps_tab.quota_shortfall_table.item(r, 0).text()
+                    for r in range(win.gaps_tab.quota_shortfall_table.rowCount())
+                ]
+                self.assertEqual(gt_names_after5, ["Nora"])
+                self.assertEqual(win.gaps_tab.gap_table.rowCount(), 0)
+
+                # All 3 weekly shortfall counters IMMEDIATELY reflect 6 - 5 = 1!
+                self.assertIn("週差額：1 班（1 人週）", win.summary_badge.text())
+                self.assertIn("週差額：1 班（1 人週）｜本週待補 1 班（1 人）", win.schedule_tab.manual_shortfall_lbl.text())
+                self.assertEqual(win.gaps_tab.kpi_labels["shortfalls"].text(), "1 班（1 筆）")
+                self.assertIn("尚缺 1 班（1 筆未滿）", win.gaps_tab.quota_hint_lbl.text())
+
+                # Fill Nora's remaining 1 clinic -> all 3 counters show 0, GapsTab table empty!
+                nora_cand = next(
+                    c for c in suggest_manual_clinics_for_assistant(st, win.result, "Nora", "2027-01-03")
+                    if c["can_add"]
+                )
+                nora_dlg = win.schedule_tab.open_clinic_cell_editor(nora_cand["clinic_id"], show_modal=False)
+                self.assertIsNotNone(nora_dlg)
                 try:
-                    # Fill 5 shifts for Aria (one by one -> each assigned clinic drops below unassigned ones)
-                    added_ids: list[str] = []
-                    first_cid = clean_add[0]["clinic_id"]
-                    for step_idx in range(5):
-                        cur_cands = suggest_manual_clinics_for_assistant(st, win.result, "Aria", "2027-01-03")
-                        next_pick = next(c for c in cur_cands if c["can_add"])
-                        dlg.toggle_clinic(next_pick["clinic_id"], add=True)
-                        added_ids.append(next_pick["clinic_id"])
-                        if step_idx == 0:
-                            # In dialog table, first assigned clinic moved BELOW remaining unassigned rows
-                            statuses = [dlg.cand_table.item(r, 4).text() for r in range(dlg.cand_table.rowCount())]
-                            first_assigned_idx = next(i for i, txt in enumerate(statuses) if "已排此診" in txt)
-                            last_unassigned_idx = max(i for i, txt in enumerate(statuses) if "已排此診" not in txt)
-                            self.assertGreater(first_assigned_idx, last_unassigned_idx)
+                    nora_dlg.add_assistant("Nora")
+                finally:
+                    nora_dlg.close()
+                    nora_dlg.deleteLater()
 
-                    # Now Aria has 12/12 (0 short); Nora still short 1!
-                    self.assertEqual(win.result.solve_mode, "manual")
-                    self.assertEqual(check_result_freshness(win.state, win.result)[0], "fresh")
+                self.assertIn("週差額：0 班", win.summary_badge.text())
+                self.assertIn("週差額：0 班", win.schedule_tab.manual_shortfall_lbl.text())
+                self.assertEqual(win.gaps_tab.kpi_labels["shortfalls"].text(), "0 班")
+                self.assertEqual(win.gaps_tab.quota_shortfall_table.rowCount(), 0)
+                self.assertEqual(wk_tbl.rowCount(), 0)
+                self.assertTrue(win.schedule_tab.weekly_all_clear_lbl.isVisible())
 
-                    # In ScheduleTab, Aria (delta==0) disappeared automatically; Nora stays visible!
-                    wk_order_after5 = [wk_tbl.item(r, 0).text() for r in range(wk_tbl.rowCount())]
-                    self.assertEqual(wk_order_after5, ["Nora"])
-                    # Checking chk_show_met_quota reveals met-quota assistants; unchecking hides them again
-                    win.schedule_tab.chk_show_met_quota.setChecked(True)
-                    app.processEvents()
-                    self.assertEqual(
-                        [wk_tbl.item(r, 0).text() for r in range(wk_tbl.rowCount())],
-                        ["Nora", "Aria", "Mia"],
-                    )
-                    win.schedule_tab.chk_show_met_quota.setChecked(False)
-                    app.processEvents()
+                html = generate_printable_html(win.state, win.result, week_keys=["2027-01-03"])
+                self.assertIn("人工確認班表", html)
+                self.assertIn("Aria", html)
 
-                    # In GapsTab, Aria automatically DISAPPEARED from 表2 & the filled clinic gap disappeared from 表1!
-                    gt_names_after5 = [
+                # Removing one clinic from Aria returns her shortfall to 1 across all 3 places & back into GapsTab
+                rm_dlg = win.schedule_tab.open_clinic_cell_editor(first_cid, show_modal=False)
+                self.assertIsNotNone(rm_dlg)
+                try:
+                    rm_dlg.remove_assistant("Aria")
+                finally:
+                    rm_dlg.close()
+                    rm_dlg.deleteLater()
+                app.processEvents()
+                self.assertEqual([wk_tbl.item(r, 0).text() for r in range(wk_tbl.rowCount())], ["Aria"])
+                self.assertFalse(win.schedule_tab.weekly_all_clear_lbl.isVisible())
+                self.assertIn("週差額：1 班（1 人週）", win.summary_badge.text())
+                self.assertIn("週差額：1 班（1 人週）", win.schedule_tab.manual_shortfall_lbl.text())
+                self.assertEqual(win.gaps_tab.kpi_labels["shortfalls"].text(), "1 班（1 筆）")
+                self.assertEqual(
+                    [
                         win.gaps_tab.quota_shortfall_table.item(r, 0).text()
                         for r in range(win.gaps_tab.quota_shortfall_table.rowCount())
-                    ]
-                    self.assertEqual(gt_names_after5, ["Nora"])
-                    self.assertEqual(win.gaps_tab.gap_table.rowCount(), 0)
-
-                    # All 3 weekly shortfall counters IMMEDIATELY reflect 6 - 5 = 1!
-                    self.assertIn("週差額：1 班（1 人週）", win.summary_badge.text())
-                    self.assertIn("週差額：1 班（1 人週）｜本週待補 1 班（1 人）", win.schedule_tab.manual_shortfall_lbl.text())
-                    self.assertEqual(win.gaps_tab.kpi_labels["shortfalls"].text(), "1 班（1 筆）")
-                    self.assertIn("尚缺 1 班（1 筆未滿）", win.gaps_tab.quota_hint_lbl.text())
-
-                    # Fill Nora's remaining 1 clinic -> all 3 counters show 0, GapsTab table empty!
-                    nora_dlg = win.schedule_tab.open_manual_fill_dialog("Nora", "2027-01-03", show_modal=False)
-                    self.assertIsNotNone(nora_dlg)
-                    try:
-                        nora_cand = next(
-                            c for c in suggest_manual_clinics_for_assistant(st, win.result, "Nora", "2027-01-03")
-                            if c["can_add"]
-                        )
-                        nora_dlg.toggle_clinic(nora_cand["clinic_id"], add=True)
-                    finally:
-                        nora_dlg.close()
-
-                    self.assertIn("週差額：0 班", win.summary_badge.text())
-                    self.assertIn("週差額：0 班", win.schedule_tab.manual_shortfall_lbl.text())
-                    self.assertEqual(win.gaps_tab.kpi_labels["shortfalls"].text(), "0 班")
-                    self.assertEqual(win.gaps_tab.quota_shortfall_table.rowCount(), 0)
-                    self.assertEqual(wk_tbl.rowCount(), 0)
-                    self.assertTrue(win.schedule_tab.weekly_all_clear_lbl.isVisible())
-
-                    html = generate_printable_html(win.state, win.result, week_keys=["2027-01-03"])
-                    self.assertIn("人工確認班表", html)
-                    self.assertIn("Aria", html)
-
-                    # Removing one clinic from Aria returns her shortfall to 1 across all 3 places & back into GapsTab
-                    dlg.toggle_clinic(first_cid, add=False)
-                    app.processEvents()
-                    self.assertEqual([wk_tbl.item(r, 0).text() for r in range(wk_tbl.rowCount())], ["Aria"])
-                    self.assertFalse(win.schedule_tab.weekly_all_clear_lbl.isVisible())
-                    self.assertIn("週差額：1 班（1 人週）", win.summary_badge.text())
-                    self.assertIn("週差額：1 班（1 人週）", win.schedule_tab.manual_shortfall_lbl.text())
-                    self.assertEqual(win.gaps_tab.kpi_labels["shortfalls"].text(), "1 班（1 筆）")
-                    self.assertEqual(
-                        [
-                            win.gaps_tab.quota_shortfall_table.item(r, 0).text()
-                            for r in range(win.gaps_tab.quota_shortfall_table.rowCount())
-                        ],
-                        ["Aria"],
-                    )
-                finally:
-                    dlg.close()
+                    ],
+                    ["Aria"],
+                )
             finally:
                 win.close()
 
@@ -10101,17 +10105,31 @@ class TestV13ManualGridEditing(unittest.TestCase):
                 dlg = win.schedule_tab.open_clinic_cell_editor(target_cid, show_modal=False)
                 self.assertIsNotNone(dlg)
                 try:
-                    # 1) Candidate table has 4 columns (no replace controls) & sorts tier=0 above tier=2
+                    # 1) Candidate table has 4 columns (no replace controls) & sorts available -> coordinate -> blocked
                     self.assertEqual(dlg.cand_table.columnCount(), 4)
                     self.assertFalse(hasattr(dlg, "replace_target_cb"))
                     tiers_seen = []
                     for r in range(dlg.cand_table.rowCount()):
                         rem_text = dlg.cand_table.item(r, 2).text()
-                        tiers_seen.append(1 if rem_text.startswith("⚠") else 0)
+                        if rem_text.startswith("✅"):
+                            tiers_seen.append(0)
+                        elif rem_text.startswith("⚠"):
+                            tiers_seen.append(1)
+                        elif rem_text.startswith("📞"):
+                            tiers_seen.append(2)
+                        else:
+                            tiers_seen.append(3)
                     self.assertEqual(tiers_seen, sorted(tiers_seen))
 
-                    # 2) Add Aria WITH reminder override -> succeeds and preserves every other clinic unchanged!
-                    updated1 = dlg.add_assistant("Aria", allow_override=True)
+                    # 2) Hard-blocked Aria (排休) CANNOT bypass via add_assistant; releasing leave first re-enables!
+                    with self.assertRaises(ValueError):
+                        dlg.add_assistant("Aria")
+                    self.assertNotIn("Aria", win.result.clinic_assignments[target_cid])
+
+                    self.assertTrue(
+                        dlg.release_leave_and_recheck("Aria", ev_aria["leave_release_info"])
+                    )
+                    updated1 = dlg.add_assistant("Aria")
                     self.assertIsNotNone(updated1)
                     self.assertIn("Aria", win.result.clinic_assignments[target_cid])
                     for cid, staff in orig_all.items():
@@ -10119,7 +10137,7 @@ class TestV13ManualGridEditing(unittest.TestCase):
                             self.assertEqual(win.result.clinic_assignments.get(cid), staff)
                     self.assertEqual(win.result.solve_mode, "manual")
 
-                    # Printable even after manual override edit (not stale!)
+                    # Printable even after manual edit (not stale!)
                     pdf_path = root / "manual_override.pdf"
                     export_weeks_pdf(win.state, win.result, pdf_path, week_keys=["2027-01-03"], allow_stale=False)
                     self.assertTrue(pdf_path.exists() and pdf_path.stat().st_size > 0)
@@ -10189,15 +10207,22 @@ class TestV13ManualGridEditing(unittest.TestCase):
 
             win = MainWindow(state_dir=root, auto_solve_on_empty=False, show_error_popup=False)
             try:
-                dlg = win.schedule_tab.open_manual_fill_dialog("Aria", "2027-01-03", show_modal=False)
+                self.assertFalse(hasattr(win.schedule_tab, "btn_manual_fill"))
+                self.assertFalse(hasattr(win.schedule_tab, "open_manual_fill_dialog"))
+                dlg = win.schedule_tab.open_clinic_cell_editor("2027-01-04_PM_K", show_modal=False)
                 self.assertIsNotNone(dlg)
                 try:
-                    self.assertFalse(dlg.chk_allow_override.isChecked())
                     with self.assertRaises(ValueError):
-                        dlg.toggle_clinic("2027-01-04_PM_K", add=True, allow_override=False)
+                        dlg.add_assistant("Aria", allow_override=True)
 
-                    dlg.chk_allow_override.setChecked(True)
-                    updated = dlg.toggle_clinic("2027-01-04_PM_K", add=True, allow_override=True)
+                    # Release leave first -> re-evaluates cleanly -> now add_assistant succeeds!
+                    from dental_scheduler.solver import evaluate_manual_clinic_assignment
+                    ev_fill = evaluate_manual_clinic_assignment(
+                        win.state, "2027-01-04_PM_K", "Aria", current_assignments=win.result.clinic_assignments
+                    )
+                    self.assertEqual(ev_fill["category"], "coordinate_leave")
+                    self.assertTrue(dlg.release_leave_and_recheck("Aria", ev_fill["leave_release_info"]))
+                    updated = dlg.add_assistant("Aria")
                     self.assertIsNotNone(updated)
                     self.assertIn("Aria", win.result.clinic_assignments["2027-01-04_PM_K"])
                 finally:
@@ -10599,7 +10624,7 @@ class TestV13ManualGridEditing(unittest.TestCase):
         )
         from dental_scheduler.qt_ui.guided_portal import GuidedPortalWindow
         from dental_scheduler.qt_ui.main_window import MainWindow
-        from dental_scheduler.solver import solve_schedule
+        from dental_scheduler.solver import evaluate_manual_clinic_assignment, solve_schedule
 
         # 1) P1 #1: Rule-revision bump in fingerprint marks pre-v1.3 fingerprint stale
         st_fp = create_demo_state()
@@ -10709,13 +10734,50 @@ class TestV13ManualGridEditing(unittest.TestCase):
                 dlg = win.schedule_tab.open_clinic_cell_editor("2027-01-04_PM_K", show_modal=False)
                 self.assertIsNotNone(dlg)
                 try:
-                    updated_p = dlg.add_assistant("Aria", allow_override=True)
+                    if evaluate_manual_clinic_assignment(
+                        win.state,
+                        "2027-01-04_PM_K",
+                        "Aria",
+                        current_assignments=win.result.clinic_assignments,
+                    )["hard_blocked"]:
+                        with self.assertRaises(ValueError):
+                            dlg.add_assistant("Aria", allow_override=False)
+                finally:
+                    dlg.close()
+                    dlg.deleteLater()
+
+                pick_cid = ""
+                pick_asst = ""
+                for c in win.state.active_clinics():
+                    if not ("2027-01-03" <= c.date <= "2027-01-09"):
+                        continue
+                    cur_names = set(win.result.clinic_assignments.get(c.id, []))
+                    for a in win.state.active_assistants():
+                        if a.name in cur_names:
+                            continue
+                        ev_ok = evaluate_manual_clinic_assignment(
+                            win.state,
+                            c.id,
+                            a.name,
+                            current_assignments=win.result.clinic_assignments,
+                        )
+                        if not ev_ok["hard_blocked"]:
+                            pick_cid = c.id
+                            pick_asst = a.name
+                            break
+                    if pick_cid:
+                        break
+                self.assertTrue(bool(pick_cid and pick_asst))
+                dlg2 = win.schedule_tab.open_clinic_cell_editor(pick_cid, show_modal=False)
+                self.assertIsNotNone(dlg2)
+                try:
+                    updated_p = dlg2.add_assistant(pick_asst)
                     self.assertIsNotNone(updated_p)
                     self.assertEqual(updated_p.target_week_keys, ["2027-01-03"])
                     self.assertEqual(len(updated_p.weekly_quota_rows), len(st_p.active_assistants()))
                 finally:
-                    dlg.close()
-                    dlg.deleteLater()
+                    dlg2.close()
+                    dlg2.deleteLater()
             finally:
                 win.close()
                 win.deleteLater()
@@ -10746,8 +10808,7 @@ class TestV13ManualGridEditing(unittest.TestCase):
             set_assistant_scheduled_off,
         )
         from dental_scheduler.qt_ui.main_window import MainWindow
-        from dental_scheduler.qt_ui.schedule_tab import ManualAssistantFillDialog
-        from dental_scheduler.solver import solve_schedule
+        from dental_scheduler.solver import solve_schedule, suggest_manual_clinics_for_assistant
 
         # 1) Round 2 P1 #1: Removing adjacent scheduled_off invalidates cross-month 2-off result
         st_apr = create_demo_state()
@@ -10828,25 +10889,27 @@ class TestV13ManualGridEditing(unittest.TestCase):
 
             win = MainWindow(state_dir=root, auto_solve_on_empty=False, show_error_popup=False)
             try:
-                # 2) ManualAssistantFillDialog preserves 1-week target_week_keys and doesn't wipe week 2027-01-10
-                fill_dlg = ManualAssistantFillDialog(
-                    win,
-                    lambda: win.state,
-                    lambda: win.result,
-                    "Aria",
-                    "2027-01-03",
-                    1,
-                    [],
-                    win.apply_manual_result,
-                )
+                # 2) Partial-week ManualClinicCellEditorDialog preserves 1-week target_week_keys and doesn't wipe week 2027-01-10
+                pick_asst = ""
+                pick_cid = ""
+                for a in win.state.active_assistants():
+                    cands = suggest_manual_clinics_for_assistant(win.state, win.result, a.name, "2027-01-03")
+                    ok_c = next((c for c in cands if not c["is_assigned"] and not c["hard_blocked"]), None)
+                    if ok_c is not None:
+                        pick_asst = a.name
+                        pick_cid = ok_c["clinic_id"]
+                        break
+                self.assertTrue(bool(pick_asst and pick_cid))
+                in_dlg = win.schedule_tab.open_clinic_cell_editor(pick_cid, show_modal=False)
+                self.assertIsNotNone(in_dlg)
                 try:
-                    updated_f = fill_dlg.toggle_clinic("2027-01-04_PM_K", True, True)
+                    updated_f = in_dlg.add_assistant(pick_asst)
                     self.assertIsNotNone(updated_f)
                     self.assertEqual(updated_f.target_week_keys, ["2027-01-03"])
                     self.assertEqual(win.state.cycle_results["2026-12-27"]["clinic_assignments"][other_cid], other_staff_before)
                 finally:
-                    fill_dlg.close()
-                    fill_dlg.deleteLater()
+                    in_dlg.close()
+                    in_dlg.deleteLater()
 
                 # 3) ManualClinicCellEditorDialog refuses edits outside partial-week coverage cleanly (no silent drop)
                 out_dlg = win.schedule_tab.open_clinic_cell_editor(other_cid, show_modal=False)
@@ -10866,8 +10929,7 @@ class TestV13ManualGridEditing(unittest.TestCase):
         from PySide6 import QtWidgets
         from dental_scheduler.models import create_demo_state, save_state, set_assistant_scheduled_off
         from dental_scheduler.qt_ui.main_window import MainWindow
-        from dental_scheduler.qt_ui.schedule_tab import ManualAssistantFillDialog
-        from dental_scheduler.solver import solve_schedule
+        from dental_scheduler.solver import evaluate_manual_clinic_assignment, solve_schedule
 
         app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -10879,29 +10941,39 @@ class TestV13ManualGridEditing(unittest.TestCase):
             save_state(st, str(root / "state.json"))
             win = MainWindow(state_dir=root, auto_solve_on_empty=False, show_error_popup=False)
             try:
-                fill_dlg = ManualAssistantFillDialog(
-                    win, lambda: win.state, lambda: win.result, "Aria", "2027-01-03", 1, [], win.apply_manual_result
-                )
+                pm_dlg = win.schedule_tab.open_clinic_cell_editor("2027-01-04_PM_K", show_modal=False)
+                self.assertIsNotNone(pm_dlg)
                 try:
-                    # Add two override shifts on 2027-01-04 (PM and EVE) while Aria is off
-                    self.assertIsNotNone(fill_dlg.toggle_clinic("2027-01-04_PM_K", add=True, allow_override=True))
-                    self.assertIsNotNone(fill_dlg.toggle_clinic("2027-01-04_EVE_K", add=True, allow_override=True))
-                    # Enable override checkbox -> UI remove button must propagate allow_override=True
-                    fill_dlg.chk_allow_override.setChecked(True)
-                    app.processEvents()
-                    rm_row = next(
-                        r for r in range(fill_dlg.cand_table.rowCount())
-                        if fill_dlg.cand_table.cellWidget(r, 5) is not None
-                        and "移除" in fill_dlg.cand_table.cellWidget(r, 5).text()
-                        and "1/4" in fill_dlg.cand_table.item(r, 0).text()
+                    # Leave conflict is strictly blocked until released via release_leave_and_recheck()
+                    with self.assertRaises(ValueError):
+                        pm_dlg.add_assistant("Aria", allow_override=True)
+                    ev_pm = evaluate_manual_clinic_assignment(
+                        win.state, "2027-01-04_PM_K", "Aria", current_assignments=win.result.clinic_assignments
                     )
-                    fill_dlg.cand_table.cellWidget(rm_row, 5).click()
-                    app.processEvents()
+                    self.assertEqual(ev_pm["category"], "coordinate_leave")
+                    self.assertTrue(ev_pm["needs_leave_release"])
+                    self.assertTrue(pm_dlg.release_leave_and_recheck("Aria", ev_pm["leave_release_info"]))
+                    self.assertIsNotNone(pm_dlg.add_assistant("Aria", allow_override=True))
+                finally:
+                    pm_dlg.close()
+                    pm_dlg.deleteLater()
+
+                eve_dlg = win.schedule_tab.open_clinic_cell_editor("2027-01-04_EVE_K", show_modal=False)
+                self.assertIsNotNone(eve_dlg)
+                try:
+                    self.assertIsNotNone(eve_dlg.add_assistant("Aria", allow_override=True))
+                finally:
+                    eve_dlg.close()
+                    eve_dlg.deleteLater()
+
+                pm_dlg2 = win.schedule_tab.open_clinic_cell_editor("2027-01-04_PM_K", show_modal=False)
+                try:
+                    self.assertIsNotNone(pm_dlg2.remove_assistant("Aria"))
                     self.assertNotIn("Aria", win.result.clinic_assignments.get("2027-01-04_PM_K", []))
                     self.assertIn("Aria", win.result.clinic_assignments.get("2027-01-04_EVE_K", []))
                 finally:
-                    fill_dlg.close()
-                    fill_dlg.deleteLater()
+                    pm_dlg2.close()
+                    pm_dlg2.deleteLater()
             finally:
                 win.close()
                 win.deleteLater()
@@ -10978,7 +11050,8 @@ class TestV13ManualGridEditing(unittest.TestCase):
                     win.demo_pill,
                 ):
                     self.assertTrue(hidden_w.isHidden())
-                self.assertTrue(hasattr(win.schedule_tab, "btn_manual_fill"))
+                self.assertFalse(hasattr(win.schedule_tab, "btn_manual_fill"))
+                self.assertFalse(hasattr(win.schedule_tab, "open_manual_fill_dialog"))
                 self.assertFalse(hasattr(win.schedule_tab, "btn_manual_print"))
 
                 # 3) Verify doctor clinic gap card + under-quota / over-quota / auto-hidden exact-quota rows
@@ -11328,6 +11401,492 @@ class TestV13ManualGridEditing(unittest.TestCase):
                 self.assertIn("AI 已完成初步排班，請開始人工微調，AI 不會介入。", pop_msg)
                 self.assertIn("12 診未排滿", pop_msg)
                 self.assertIn("已歸 0 不排診", pop_msg)
+            finally:
+                win.close()
+                win.deleteLater()
+
+    def test_v14_ui_ux_improvements_verification(self):
+        import copy
+        import sys
+        from PySide6 import QtWidgets
+        from dental_scheduler.models import (
+            AppState,
+            Assistant,
+            ClinicSession,
+            DoctorRule,
+            add_clinic_session,
+            create_demo_state,
+            save_state,
+            set_assistant_cycle_locked,
+            set_assistant_scheduled_off,
+            set_week_locked,
+            week_workdates_mon_sat,
+        )
+        from dental_scheduler.qt_ui.main_window import MainWindow
+        from dental_scheduler.solver import (
+            compute_gap_shortage_totals,
+            evaluate_manual_clinic_assignment,
+            rebuild_result_after_manual_edits,
+            solve_schedule,
+        )
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            st = AppState(
+                year=2027,
+                month=1,
+                is_demo_data=False,
+                pending_dates=[],
+                doctor_rules={
+                    "K": DoctorRule(code="K", name="郭俊良", color="#15803D", min_staff=1, desired_staff=1, min_independent=1),
+                    "C": DoctorRule(code="C", name="張齡之", color="#9333EA", min_staff=1, desired_staff=1, min_independent=1),
+                },
+                assistants={
+                    "Aria": Assistant(name="Aria", active=True, is_independent=True, can_evening=True, qualified_doctors=["K", "C"]),
+                    "Ruby": Assistant(name="Ruby", active=True, is_independent=True, can_evening=False, weekly_target_clinics=10, qualified_doctors=["K", "C"]),
+                    "Mia": Assistant(name="Mia", active=True, is_independent=True, can_evening=True, qualified_doctors=["K", "C"]),
+                },
+            )
+            wds = week_workdates_mon_sat("2027-01-03")
+            for d_s in wds:
+                add_clinic_session(st, d_s, "AM", "K", "09:00", "12:00")
+                add_clinic_session(st, d_s, "PM", "K", "14:00", "17:00")
+                if d_s != wds[-1]:
+                    add_clinic_session(st, d_s, "EVE", "C", "18:00", "21:00")
+            set_assistant_scheduled_off(st.assistants["Aria"], wds[0], True)
+            set_assistant_scheduled_off(st.assistants["Ruby"], wds[0], True)
+            set_assistant_scheduled_off(st.assistants["Mia"], wds[1], True)
+            set_week_locked(st, "2027-01-03", True)
+
+            # Build assignments where Aria=12, Ruby=10, Mia=12 (all quotas met!), yet wds[2]_EVE_C has min_staff=2 and 0 assigned (gap=1 clinic, 2 seats!)
+            ca: dict[str, list[str]] = {c.id: [] for c in st.clinics}
+            non_gap_k = [c for c in st.clinics if c.doctor_code == "K"]
+            # Give Aria 12 on wds[1..5]
+            for c in [x for x in non_gap_k if x.date != wds[0]][:10]:
+                ca[c.id].append("Aria")
+            for d_s in wds[1:3]:
+                ca[f"{d_s}_EVE_C"].append("Aria")
+            # Give Ruby 10 AM/PM on wds[1..5]
+            for d_s in wds[1:6]:
+                ca[f"{d_s}_AM_K"].append("Ruby")
+                ca[f"{d_s}_PM_K"].append("Ruby")
+            # Give Mia 12 on wds[0,2,3,4,5] leaving wds[2]_EVE_C empty!
+            for d_s in (wds[0], wds[2], wds[3], wds[4], wds[5]):
+                ca[f"{d_s}_AM_K"].append("Mia")
+                ca[f"{d_s}_PM_K"].append("Mia")
+            ca[f"{wds[0]}_EVE_C"].append("Mia")
+            ca[f"{wds[3]}_EVE_C"].append("Mia")
+            # Clear wds[2]_EVE_C and require min_staff=2 so ONLY wds[2]_EVE_C has missing 2 seats!
+            st.get_clinic(f"{wds[2]}_EVE_C").min_staff = 2
+            st.get_clinic(f"{wds[2]}_EVE_C").desired_staff = 2
+            ca[f"{wds[2]}_EVE_C"] = []
+            # Remove Aria's extra EVE on wds[2] and replace on wds[4]_EVE_C so Aria still has 12!
+            ca[f"{wds[4]}_EVE_C"].append("Aria")
+
+            res = rebuild_result_after_manual_edits(
+                st, None, ca, target_week_keys=["2027-01-03"], validate_assignments=False
+            )
+            st.last_result = res.to_dict()
+            save_state(st, str(root / "state.json"))
+
+            win = MainWindow(state_dir=root, auto_solve_on_empty=False, show_error_popup=False)
+            try:
+                win.resize(1440, 900)
+                win.show()
+                win.schedule_tab.focus_week("2027-01-03")
+                app.processEvents()
+
+                # 1) Assistant quotas met + clinic gap still present -> NEVER claim full completion!
+                gap_c, gap_s = compute_gap_shortage_totals(win.result.gaps)
+                self.assertEqual(gap_c, 1)
+                self.assertEqual(gap_s, 2)
+                self.assertIn("已人工調整", win.optimality_badge.text())
+                self.assertNotIn("人工確認班表", win.optimality_badge.text())
+                self.assertIn("缺人診次：1 診", win.summary_badge.text())
+                self.assertIn("缺 2 人次", win.summary_badge.text())
+                self.assertIn("缺人診次：1 診", win.btn_gap_shortcut.text())
+                self.assertIn("本週助理目標班數已達標", win.schedule_tab.weekly_all_clear_lbl.text())
+                self.assertIn("待補人", win.schedule_tab.weekly_all_clear_lbl.text())
+
+                # 2) Auto-narrowed sidebar + manual expand stays expanded across refreshes
+                self.assertTrue(win.schedule_tab._summary_compact_mode)
+                win.schedule_tab.btn_toggle_summary.click()
+                app.processEvents()
+                self.assertFalse(win.schedule_tab._summary_compact_mode)
+                self.assertEqual(win.schedule_tab._summary_user_override, True)
+                win.schedule_tab.refresh()
+                app.processEvents()
+                self.assertFalse(win.schedule_tab._summary_compact_mode)
+
+                # 3) Unified cross-year cycle selector & week scope display (never bare "2027 年 1 月")
+                self.assertIn("第 1 週期", win.month_cb.currentText())
+                self.assertIn("2026/12/27–2027/1/23", win.month_cb.currentText())
+                self.assertTrue(win.cycle_status_pill.isHidden())
+                self.assertTrue(win.schedule_tab.week_meta_lbl.isVisible())
+                self.assertIn("2027/1/3–1/9", win.schedule_tab.week_meta_lbl.text())
+
+                # 4) Redundant sidebar red button removed; direct gap entry from main screen -> locate gap -> rule warnings allow manual override while overlap stays blocked
+                self.assertFalse(hasattr(win.schedule_tab, "btn_open_gaps_from_sidebar"))
+                self.assertFalse(hasattr(win.schedule_tab, "btn_manual_fill"))
+                self.assertFalse(hasattr(win.schedule_tab, "open_manual_fill_dialog"))
+                win.btn_gap_shortcut.click()
+                app.processEvents()
+                self.assertTrue(win.settings_dialog.isVisible())
+                self.assertIs(win.settings_tabs.currentWidget(), win.gaps_tab)
+                self.assertEqual(win.gaps_tab.kpi_labels["gaps"].text(), "1 診（缺 2 人次）")
+
+                cell_dlg = win.gaps_tab._trigger_locate_selected_gap()
+                self.assertIsNotNone(cell_dlg)
+                app.processEvents()
+                self.assertTrue(cell_dlg.isVisible())
+                try:
+                    # Ruby has can_evening=False on EVE -> warns ("coordinate_now") with enabled "⚠ 仍要排入" and allows leader override!
+                    ev_ruby = evaluate_manual_clinic_assignment(
+                        win.state, f"{wds[2]}_EVE_C", "Ruby", current_assignments=win.result.clinic_assignments
+                    )
+                    self.assertEqual(ev_ruby["category"], "coordinate_now")
+                    self.assertFalse(ev_ruby["manual_blocked"])
+                    ruby_row = next(
+                        r for r in range(cell_dlg.cand_table.rowCount())
+                        if cell_dlg.cand_table.item(r, 0).text().startswith("Ruby")
+                    )
+                    self.assertTrue(cell_dlg.cand_table.cellWidget(ruby_row, 3).isEnabled())
+                    self.assertIn("仍要排入", cell_dlg.cand_table.cellWidget(ruby_row, 3).text())
+                    cell_dlg.cand_table.selectRow(ruby_row)
+                    app.processEvents()
+                    self.assertIn("Ruby", cell_dlg.reason_detail_lbl.text())
+                    self.assertIn("晚診", cell_dlg.reason_detail_lbl.text())
+                    self.assertIsNotNone(cell_dlg.add_assistant("Ruby", allow_override=True))
+                    self.assertIn("Ruby", win.result.clinic_assignments.get(f"{wds[2]}_EVE_C", []))
+
+                    # Simultaneous overlap ALSO shows clear side warning ("coordinate_now", manual_blocked=False) so leader can override!
+                    st_ov = copy.deepcopy(win.state)
+                    c_ov = add_clinic_session(st_ov, wds[2], "EVE", "K", "18:00", "21:00")
+                    ca_ov = copy.deepcopy(win.result.clinic_assignments)
+                    ca_ov[c_ov.id] = ["Mia"]
+                    ev_ov = evaluate_manual_clinic_assignment(
+                        st_ov, f"{wds[2]}_EVE_C", "Mia", current_assignments=ca_ov
+                    )
+                    self.assertEqual(ev_ov["category"], "coordinate_now")
+                    self.assertFalse(ev_ov["manual_blocked"])
+                    self.assertTrue(any("時段重疊" in w for w in ev_ov["overridable_rule_errors"]))
+
+                    # Fixed closed slot (Sunday) stays strictly blocked
+                    sun_id = f"{wds[0].replace(wds[0][-2:], f'{int(wds[0][-2:]) - 1:02d}')}_AM_C"
+                    st_ov.clinics.append(
+                        ClinicSession(id=sun_id, date=sun_id.split("_")[0], period="AM", doctor_code="C", start_time="09:00", end_time="12:00")
+                    )
+                    ev_sun = evaluate_manual_clinic_assignment(st_ov, sun_id, "Mia", current_assignments=ca_ov)
+                    self.assertEqual(ev_sun["category"], "blocked")
+                    self.assertTrue(ev_sun["manual_blocked"])
+                finally:
+                    cell_dlg.close()
+                    cell_dlg.deleteLater()
+
+                # 5) CalendarTab cleanup: no per-cell "已鎖定", filter bar counts, missing weeks & filled-not-locked
+                st_cal = create_demo_state()
+                for d_s in ["2026-12-28", "2027-01-04", "2027-01-11", "2027-01-18"]:
+                    set_assistant_scheduled_off(st_cal.assistants["Aria"], d_s, True)
+                    set_assistant_scheduled_off(st_cal.assistants["Mia"], d_s, True)
+                set_assistant_cycle_locked(st_cal, "Aria", 1, True)
+                win.state = st_cal
+                win.refresh_all()
+                win.tabs.setCurrentWidget(win.calendar_tab)
+                app.processEvents()
+
+                cal = win.calendar_tab
+                self.assertTrue(all(w["lock_lbl"].isHidden() for w in cal._leave_cell_widgets.values()))
+                self.assertIn("已送出 (1)", cal.btn_roster_filter_submitted.text())
+                self.assertIn("未完成 (9)", cal.btn_roster_filter_incomplete.text())
+
+                tbl = cal.team_leave_overview_table
+                self.assertLessEqual(tbl.height(), 130)
+                self.assertGreaterEqual(tbl.height(), 76)
+                unlocked_idxs = [r for r in range(tbl.rowCount()) if "未鎖定" in tbl.item(r, 1).text()]
+                locked_idxs = [r for r in range(tbl.rowCount()) if "已鎖定" in tbl.item(r, 1).text()]
+                self.assertTrue(unlocked_idxs and locked_idxs)
+                self.assertLess(max(unlocked_idxs), min(locked_idxs))
+                status_by_name = {
+                    tbl.item(r, 0).text(): tbl.item(r, 1).text()
+                    for r in range(tbl.rowCount())
+                }
+                self.assertIn("已送出", status_by_name["Aria"])
+                self.assertIn("已填完・未送出", status_by_name["Mia"])
+                self.assertIn("缺 W1、W2、W3、W4", status_by_name["Emily"])
+
+                # Check 3 responsive sizes (1440x900, 1920x1080, 1536x864) do not clip
+                win.tabs.setCurrentWidget(win.schedule_tab)
+                for w_px, h_px in ((1440, 900), (1920, 1080), (1536, 864)):
+                    win.resize(w_px, h_px)
+                    app.processEvents()
+                    self.assertLessEqual(win.minimumSizeHint().width(), w_px)
+                    self.assertLessEqual(win.minimumSizeHint().height(), h_px)
+            finally:
+                win.close()
+                win.deleteLater()
+
+    def test_v14_codex_round1_fixes(self):
+        import sys
+        from PySide6 import QtWidgets
+        from dental_scheduler.models import (
+            AppState,
+            Assistant,
+            DoctorRule,
+            add_clinic_session,
+            save_state,
+            set_assistant_annual_leave,
+            set_assistant_scheduled_off,
+            week_workdates_mon_sat,
+        )
+        from dental_scheduler.qt_ui.main_window import MainWindow
+        from dental_scheduler.solver import evaluate_manual_clinic_assignment, rebuild_result_after_manual_edits
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            st = AppState(
+                year=2027,
+                month=1,
+                is_demo_data=False,
+                pending_dates=[],
+                doctor_rules={
+                    "C": DoctorRule(code="C", name="張齡之", color="#9333EA", min_staff=1, desired_staff=1, min_independent=1),
+                },
+                assistants={
+                    "Aria": Assistant(name="Aria", active=True, is_independent=True, can_evening=True, qualified_doctors=["C"]),
+                    "Ruby": Assistant(name="Ruby", active=True, is_independent=True, can_evening=False, weekly_target_clinics=10, qualified_doctors=["C"]),
+                },
+                clinics=[],
+                unavailabilities=[],
+            )
+            wds1 = week_workdates_mon_sat("2027-01-03")
+            wds2 = week_workdates_mon_sat("2027-01-10")
+            c_mon_eve = add_clinic_session(st, wds1[0], "EVE", "C", "18:00", "21:00")
+            c_tue_am = add_clinic_session(st, wds1[1], "AM", "C", "09:00", "12:00")
+            add_clinic_session(st, wds2[0], "AM", "C", "09:00", "12:00")
+            set_assistant_scheduled_off(st.assistants["Aria"], wds1[0], True)
+            res = rebuild_result_after_manual_edits(st, None, {c_mon_eve.id: [], c_tue_am.id: []}, target_week_keys=["2027-01-03"])
+            st.last_result = res.to_dict()
+            save_state(st, str(root / "state.json"))
+
+            win = MainWindow(state_dir=root, auto_solve_on_empty=False, show_error_popup=False)
+            try:
+                # 1) Accepted Ruby EVE override does NOT block subsequent available addition of Aria on Tue AM
+                d1 = win.schedule_tab.open_clinic_cell_editor(c_mon_eve.id, show_modal=False)
+                try:
+                    self.assertIsNotNone(d1.add_assistant("Ruby", allow_override=True))
+                finally:
+                    d1.close()
+                    d1.deleteLater()
+                d2 = win.schedule_tab.open_clinic_cell_editor(c_tue_am.id, show_modal=False)
+                try:
+                    self.assertIsNotNone(d2.add_assistant("Aria"))
+                    self.assertIn("Aria", win.result.clinic_assignments.get(c_tue_am.id, []))
+                finally:
+                    d2.close()
+                    d2.deleteLater()
+
+                # 2) GapsTab current-week filter on unsolved week does NOT manufacture fake shortfalls
+                win.gaps_tab.set_focus_week("2027-01-10")
+                win.gaps_tab.chk_filter_current_week.setChecked(True)
+                app.processEvents()
+                self.assertEqual(win.gaps_tab.quota_shortfall_table.rowCount(), 0)
+                self.assertEqual(win.gaps_tab.kpi_labels["shortfalls"].text(), "0 班")
+                win.gaps_tab.chk_filter_current_week.setChecked(False)
+
+                # 3) GapsTab recomputes fresh quotas when stale (annual leave added -> Aria req drops 12 -> 10)
+                set_assistant_annual_leave(win.state.assistants["Aria"], wds1[2], True)
+                win.gaps_tab.chk_only_shortfalls.setChecked(False)
+                win.gaps_tab.refresh()
+                aria_q = next(r for r in win.gaps_tab._quota_rows if r["assistant_name"] == "Aria")
+                self.assertEqual(aria_q["required_clinics"], 10)
+
+                # 4) release_leave_and_recheck rolls back leave changes if save_current_state fails
+                ev_leave = evaluate_manual_clinic_assignment(
+                    win.state, c_mon_eve.id, "Aria", current_assignments=win.result.clinic_assignments
+                )
+                self.assertTrue(ev_leave["needs_leave_release"])
+                d3 = win.schedule_tab.open_clinic_cell_editor(c_mon_eve.id, show_modal=False)
+                orig_save = win.save_current_state
+                win.save_current_state = lambda: False
+                try:
+                    self.assertFalse(d3.release_leave_and_recheck("Aria", ev_leave["leave_release_info"]))
+                    self.assertIn(wds1[0], win.state.assistants["Aria"].scheduled_off_dates)
+                finally:
+                    win.save_current_state = orig_save
+                    d3.close()
+                    d3.deleteLater()
+            finally:
+                win.close()
+                win.deleteLater()
+
+    def test_v14_codex_round2_fixes(self):
+        import sys
+        from PySide6 import QtWidgets
+        from dental_scheduler.models import (
+            AppState,
+            Assistant,
+            DoctorRule,
+            add_clinic_session,
+            check_result_freshness,
+            save_state,
+            set_assistant_annual_leave,
+            week_workdates_mon_sat,
+        )
+        from dental_scheduler.qt_ui.main_window import MainWindow
+        from dental_scheduler.solver import rebuild_result_after_manual_edits
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            st = AppState(
+                year=2027,
+                month=1,
+                is_demo_data=False,
+                pending_dates=[],
+                doctor_rules={
+                    "C": DoctorRule(code="C", name="張齡之", color="#9333EA", min_staff=1, desired_staff=1, min_independent=1),
+                },
+                assistants={
+                    "Aria": Assistant(name="Aria", active=True, is_independent=True, can_evening=True, qualified_doctors=["C"]),
+                    "Mia": Assistant(name="Mia", active=True, is_independent=True, can_evening=True, qualified_doctors=["C"]),
+                },
+                clinics=[],
+                unavailabilities=[],
+            )
+            wds1 = week_workdates_mon_sat("2027-01-03")
+            wds2 = week_workdates_mon_sat("2027-01-10")
+            c_mon = add_clinic_session(st, wds1[0], "AM", "C", "09:00", "12:00")
+            c_tue = add_clinic_session(st, wds1[1], "AM", "C", "09:00", "12:00")
+            add_clinic_session(st, wds2[0], "AM", "C", "09:00", "12:00")
+            res = rebuild_result_after_manual_edits(st, None, {c_mon.id: ["Aria"], c_tue.id: []}, target_week_keys=["2027-01-03"])
+            st.last_result = res.to_dict()
+            save_state(st, str(root / "state.json"))
+
+            win = MainWindow(state_dir=root, auto_solve_on_empty=False, show_error_popup=False)
+            try:
+                # 1) Unrelated addition does NOT certify carried leave conflict as fresh
+                set_assistant_annual_leave(win.state.assistants["Aria"], wds1[0], True)
+                d_tue = win.schedule_tab.open_clinic_cell_editor(c_tue.id, show_modal=False)
+                try:
+                    with self.assertRaises(ValueError):
+                        d_tue.add_assistant("Mia")
+                    self.assertEqual(check_result_freshness(win.state, win.result)[0], "stale")
+                finally:
+                    d_tue.close()
+                    d_tue.deleteLater()
+
+                # 2) Stale GapsTab recomputes newly added unstaffed clinic gap (does not report stale 0 診)
+                set_assistant_annual_leave(win.state.assistants["Aria"], wds1[0], False)
+                c_wed = add_clinic_session(win.state, wds1[2], "AM", "C", "09:00", "12:00")
+                win.gaps_tab.refresh()
+                self.assertEqual(win.gaps_tab.kpi_labels["gaps"].text(), "2 診（缺 2 人次）")
+                self.assertEqual(win.gaps_tab.gap_table.rowCount(), 2)
+                c_wed.cancelled = True
+
+                # 3) Unsolved focused week in GapsTab reports "未求解" instead of "0 診" all-clear
+                win.gaps_tab.set_focus_week("2027-01-10")
+                win.gaps_tab.chk_filter_current_week.setChecked(True)
+                app.processEvents()
+                self.assertEqual(win.gaps_tab.kpi_labels["complete"].text(), "未納入本次求解")
+                self.assertEqual(win.gaps_tab.kpi_labels["gaps"].text(), "未求解")
+                self.assertIn("尚未納入本次局部求解", win.gaps_tab.gap_detail_lbl.text())
+                win.gaps_tab.chk_filter_current_week.setChecked(False)
+
+                # 4) Undo after leave change rebuilds fresh quotas (10 -> 12)
+                set_assistant_annual_leave(win.state.assistants["Mia"], wds1[3], True)
+                d_tue2 = win.schedule_tab.open_clinic_cell_editor(c_tue.id, show_modal=False)
+                try:
+                    d_tue2.add_assistant("Aria")
+                finally:
+                    d_tue2.close()
+                    d_tue2.deleteLater()
+                set_assistant_annual_leave(win.state.assistants["Mia"], wds1[3], False)
+                self.assertTrue(win.schedule_tab.undo_last_manual_edit())
+                self.assertEqual(check_result_freshness(win.state, win.result)[0], "fresh")
+                mia_q = next(r for r in win.result.weekly_quota_rows if r["assistant_name"] == "Mia")
+                self.assertEqual(mia_q["required_clinics"], 12)
+            finally:
+                win.close()
+                win.deleteLater()
+
+    def test_v14_codex_round3_fixes(self):
+        import sys
+        from PySide6 import QtWidgets
+        from dental_scheduler.models import (
+            AppState,
+            Assistant,
+            DoctorRule,
+            add_clinic_session,
+            check_result_freshness,
+            save_state,
+            set_assistant_annual_leave,
+            week_workdates_mon_sat,
+        )
+        from dental_scheduler.qt_ui.main_window import MainWindow
+        from dental_scheduler.solver import rebuild_result_after_manual_edits
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            st = AppState(
+                year=2027,
+                month=1,
+                is_demo_data=False,
+                pending_dates=[],
+                doctor_rules={
+                    "C": DoctorRule(code="C", name="張齡之", color="#9333EA", min_staff=1, desired_staff=1, min_independent=1),
+                },
+                assistants={
+                    "Aria": Assistant(name="Aria", active=True, is_independent=True, can_evening=True, qualified_doctors=["C"]),
+                    "Mia": Assistant(name="Mia", active=True, is_independent=True, can_evening=True, qualified_doctors=["C"]),
+                },
+                clinics=[],
+                unavailabilities=[],
+            )
+            wds1 = week_workdates_mon_sat("2027-01-03")
+            wds2 = week_workdates_mon_sat("2027-01-10")
+            c_am = add_clinic_session(st, wds1[0], "AM", "C", "09:00", "12:00")
+            c_pm = add_clinic_session(st, wds1[0], "PM", "C", "14:00", "17:00")
+            c_w2 = add_clinic_session(st, wds2[0], "AM", "C", "09:00", "12:00")
+            res = rebuild_result_after_manual_edits(
+                st, None, {c_am.id: ["Aria"], c_pm.id: ["Aria"], c_w2.id: []}, target_week_keys=["2027-01-03", "2027-01-10"]
+            )
+            st.last_result = res.to_dict()
+            save_state(st, str(root / "state.json"))
+
+            win = MainWindow(state_dir=root, auto_solve_on_empty=False, show_error_popup=False)
+            try:
+                # 1) Filtered completion KPI uses focused week's clinic count, not whole-result total
+                win.gaps_tab.set_focus_week("2027-01-03")
+                win.gaps_tab.chk_filter_current_week.setChecked(True)
+                app.processEvents()
+                self.assertEqual(win.gaps_tab.kpi_labels["complete"].text(), "2 / 2 診")
+                self.assertEqual(win.gaps_tab.kpi_labels["gaps"].text(), "0 診")
+                win.gaps_tab.chk_filter_current_week.setChecked(False)
+
+                # 2) Incremental removal of multiple conflicts works and stays stale until last conflict removed
+                d_am = win.schedule_tab.open_clinic_cell_editor(c_am.id, show_modal=False)
+                d_pm = win.schedule_tab.open_clinic_cell_editor(c_pm.id, show_modal=False)
+                try:
+                    set_assistant_annual_leave(win.state.assistants["Aria"], wds1[0], True)
+                    self.assertIsNotNone(d_am.remove_assistant("Aria"))
+                    self.assertNotIn("Aria", win.result.clinic_assignments.get(c_am.id, []))
+                    self.assertEqual(check_result_freshness(win.state, win.result)[0], "stale")
+
+                    self.assertIsNotNone(d_pm.remove_assistant("Aria"))
+                    self.assertNotIn("Aria", win.result.clinic_assignments.get(c_pm.id, []))
+                    self.assertEqual(check_result_freshness(win.state, win.result)[0], "fresh")
+
+                    # 3) Undo into a leave-conflicting snapshot refuses instead of certifying fresh
+                    self.assertFalse(win.schedule_tab.undo_last_manual_edit())
+                    self.assertNotIn("Aria", win.result.clinic_assignments.get(c_pm.id, []))
+                finally:
+                    d_am.close()
+                    d_am.deleteLater()
+                    d_pm.close()
+                    d_pm.deleteLater()
             finally:
                 win.close()
                 win.deleteLater()

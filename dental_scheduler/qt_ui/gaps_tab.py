@@ -12,18 +12,24 @@ from dental_scheduler.models import (
     PERIODS,
     PERIOD_LABELS,
     add_clinic_session,
+    check_result_freshness,
     default_cycle_index_for_state,
+    format_cycle_date_range,
     format_doctor_display,
+    format_week_date_range,
     hhmm_to_min,
+    week_key_for_date,
     week_workdates_mon_sat,
     weeks_in_cycle,
 )
 from dental_scheduler.solver import (
     GapRecord,
     ScheduleResult,
+    compute_gap_shortage_totals,
     compute_schedule_summaries,
     compute_shortfall_totals,
     find_overtime_standby_candidates,
+    rebuild_result_after_manual_edits,
 )
 from .theme import COLORS, TIER_COLORS, clear_layout, format_short_date, show_finalized_locked_info
 
@@ -113,6 +119,7 @@ class GapsTab(QtWidgets.QWidget):
     """Tab 4: Formal Status Banner, Weekly Quota Shortfalls, Clinic Gaps, Ranked Backups & Overtime Simulator."""
 
     diagnostic_solve_requested = QtCore.Signal()
+    locate_gap_clinic_requested = QtCore.Signal(str)
 
     def __init__(
         self,
@@ -121,6 +128,7 @@ class GapsTab(QtWidgets.QWidget):
         on_unlock_conflict: Callable[[str, str, bool], None],
         on_apply_candidate: Callable[[str, dict], None],
         on_solve_requested: Callable[[], None],
+        on_locate_gap_clinic: Optional[Callable[[str], object]] = None,
     ):
         super().__init__()
         self.get_state = get_state
@@ -128,15 +136,32 @@ class GapsTab(QtWidgets.QWidget):
         self.on_unlock_conflict = on_unlock_conflict
         self.on_apply_candidate = on_apply_candidate
         self.on_solve_requested = on_solve_requested
+        self.on_locate_gap_clinic = on_locate_gap_clinic
         self._gaps: list[GapRecord] = []
         self._quota_rows: list[dict] = []
         self._loaded_ym: tuple[int, int] = (0, 0)
+        self._focus_week_key: str = ""
         self._build_ui()
 
     def _build_ui(self) -> None:
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(6)
+
+        # ---- Scope Indicator & Current-Week Filter Strip ----
+        scope_bar = QtWidgets.QFrame()
+        scope_bar.setObjectName("Card")
+        sb_lay = QtWidgets.QHBoxLayout(scope_bar)
+        sb_lay.setContentsMargins(10, 5, 10, 5)
+        sb_lay.setSpacing(8)
+        self.scope_lbl = QtWidgets.QLabel("目前範圍：—")
+        self.scope_lbl.setStyleSheet(f"color:{COLORS['text']}; font-weight:700; font-size:8.8pt; border:none;")
+        sb_lay.addWidget(self.scope_lbl, 1)
+        self.chk_filter_current_week = QtWidgets.QCheckBox("僅顯示目前查看週次")
+        self.chk_filter_current_week.setChecked(False)
+        self.chk_filter_current_week.toggled.connect(lambda _c: self.refresh())
+        sb_lay.addWidget(self.chk_filter_current_week)
+        lay.addWidget(scope_bar)
 
         # ---- Prominent Formal vs Diagnostic Status Banner ----
         self.formal_banner = QtWidgets.QFrame()
@@ -276,11 +301,12 @@ class GapsTab(QtWidgets.QWidget):
         self.gap_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.gap_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
         self.gap_table.itemSelectionChanged.connect(self._on_gap_selected)
-        self.gap_table.setMinimumHeight(80)
+        self.gap_table.cellDoubleClicked.connect(lambda _r, _c: self._trigger_locate_selected_gap())
+        self.gap_table.setMinimumHeight(64)
         g_lay.addWidget(self.gap_table)
         self.gap_h_split.addWidget(self.gap_group)
 
-        bg = QtWidgets.QGroupBox("🤝 備選加班／協調人選（依建議順位排序）")
+        bg = QtWidgets.QGroupBox("🤝 備選加班／協調人選（點下方按鈕可直接定位到班表補人）")
         b_lay = QtWidgets.QVBoxLayout(bg)
         b_lay.setContentsMargins(6, 6, 6, 6)
         self.gap_detail_lbl = QtWidgets.QLabel("請先在左側點選一筆缺口項目。")
@@ -290,9 +316,16 @@ class GapsTab(QtWidgets.QWidget):
         )
         b_lay.addWidget(self.gap_detail_lbl)
 
+        self.btn_locate_gap_clinic = QtWidgets.QPushButton("✏️ 定位到班表並補班")
+        self.btn_locate_gap_clinic.setObjectName("PrimaryBtn")
+        self.btn_locate_gap_clinic.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_locate_gap_clinic.setEnabled(False)
+        self.btn_locate_gap_clinic.clicked.connect(self._trigger_locate_selected_gap)
+        b_lay.addWidget(self.btn_locate_gap_clinic)
+
         self.cand_scroll = QtWidgets.QScrollArea()
         self.cand_scroll.setWidgetResizable(True)
-        self.cand_scroll.setMinimumHeight(96)
+        self.cand_scroll.setMinimumHeight(56)
         self.cand_body = QtWidgets.QWidget()
         self.cand_body.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Minimum
@@ -550,9 +583,27 @@ class GapsTab(QtWidgets.QWidget):
                 return []
         return []
 
+    def set_focus_week(self, week_key: Optional[str]) -> None:
+        self._focus_week_key = week_key_for_date(week_key) if week_key else ""
+
     def refresh(self) -> None:
         state = self.get_state()
         cur_cyc = self._active_cycle(state)
+        target_weeks = weeks_in_cycle(cur_cyc)
+        if hasattr(self, "scope_lbl"):
+            cyc_lbl = f"第 {cur_cyc} 週期｜{format_cycle_date_range(cur_cyc)}"
+            wk_focus = self._focus_week_key if self._focus_week_key in target_weeks else ""
+            if wk_focus:
+                w_idx = target_weeks.index(wk_focus) + 1
+                self.scope_lbl.setText(
+                    f"目前週期：{cyc_lbl} ｜ 目前週次：W{w_idx}（{format_week_date_range(wk_focus)}）"
+                )
+                self.chk_filter_current_week.setText(f"僅顯示目前週次（W{w_idx}）")
+                self.chk_filter_current_week.setEnabled(True)
+            else:
+                self.scope_lbl.setText(f"目前週期：{cyc_lbl}（4 週）")
+                self.chk_filter_current_week.setText("僅顯示目前查看週次")
+                self.chk_filter_current_week.setEnabled(False)
         if (
             self._loaded_ym != (state.year, state.month)
             or getattr(self, "_loaded_cycle", None) != cur_cyc
@@ -560,8 +611,6 @@ class GapsTab(QtWidgets.QWidget):
         ):
             self._populate_ot_selectors()
         result = self.get_result()
-
-        target_weeks = weeks_in_cycle(cur_cyc)
         if result is None:
             self.formal_banner.setVisible(False)
             self.overflow_banner.setVisible(False)
@@ -609,14 +658,25 @@ class GapsTab(QtWidgets.QWidget):
             self.btn_run_diagnostic.setVisible(False)
             self.formal_banner.setVisible(True)
         elif result.formal_passed and not result.is_diagnostic:
-            self.formal_banner.setStyleSheet(
-                f"QFrame {{ background:{COLORS['success_soft']}; border:1px solid {COLORS['success']}; border-radius:4px; }}"
-            )
-            self.formal_banner_lbl.setStyleSheet("color:#065F46; font-weight:700; border:none; background:transparent;")
-            if result.formal_status_message and "11 診但書" in result.formal_status_message:
-                self.formal_banner_lbl.setText(f"✅ {result.formal_status_message}")
+            g_cnt, g_seats = compute_gap_shortage_totals(result.gaps)
+            if g_cnt > 0 or result.conflicts:
+                self.formal_banner.setStyleSheet(
+                    f"QFrame {{ background:{COLORS['warning_soft']}; border:1px solid {COLORS['warning_border']}; border-radius:4px; }}"
+                )
+                self.formal_banner_lbl.setStyleSheet("color:#92400E; font-weight:700; border:none; background:transparent;")
+                seat_txt = f"／缺 {g_seats} 人次" if g_seats > 0 else ""
+                self.formal_banner_lbl.setText(
+                    f"⚠ 初版已排（助理目標已達標，但仍有 {g_cnt} 診門診缺口{seat_txt}，請點選下方明細定位補班）"
+                )
             else:
-                self.formal_banner_lbl.setText("✅ 正式班表求解通過：所有資料完整週皆嚴格滿足每週 12 診等式與排休／特休／工時硬限制。")
+                self.formal_banner.setStyleSheet(
+                    f"QFrame {{ background:{COLORS['success_soft']}; border:1px solid {COLORS['success']}; border-radius:4px; }}"
+                )
+                self.formal_banner_lbl.setStyleSheet("color:#065F46; font-weight:700; border:none; background:transparent;")
+                if result.formal_status_message and "11 診但書" in result.formal_status_message:
+                    self.formal_banner_lbl.setText(f"✅ {result.formal_status_message}")
+                else:
+                    self.formal_banner_lbl.setText("✅ 正式班表求解通過：所有資料完整週皆嚴格滿足每週 12 診等式與排休／特休／工時硬限制。")
             self.btn_run_diagnostic.setVisible(False)
             self.formal_banner.setVisible(True)
         elif result.solve_mode == "manual":
@@ -670,26 +730,72 @@ class GapsTab(QtWidgets.QWidget):
         # ---- Weekly Quota & Shortfall Rows (strictly scoped to solved weeks for consistent totals) ----
         solved_wk_set = set(result.target_week_keys) if result.target_week_keys else set(target_weeks)
         eff_target_weeks = [w for w in target_weeks if w in solved_wk_set] or list(target_weeks)
-        saved_rows = {
-            (row["week_key"], row["assistant_name"]): row
-            for row in result.weekly_quota_rows
-            if row.get("week_key") in eff_target_weeks and row.get("assistant_name")
-        }
-        if saved_rows and all(any(wk == w for (w, _an) in saved_rows) for wk in eff_target_weeks):
-            self._quota_rows = list(saved_rows.values())
+        wk_focus = self._focus_week_key if self._focus_week_key in target_weeks else ""
+        filter_wk = bool(wk_focus and hasattr(self, "chk_filter_current_week") and self.chk_filter_current_week.isChecked())
+        if filter_wk:
+            eff_target_weeks = [w for w in eff_target_weeks if w == wk_focus]
+        unsolved_focus = bool(filter_wk and not eff_target_weeks)
+        adj_states = self._adjacent_states()
+        freshness, _ = check_result_freshness(state, result, adjacent_states=adj_states)
+        view_result = result
+        if unsolved_focus:
+            self._quota_rows = []
+        elif freshness == "fresh":
+            saved_rows = {
+                (row["week_key"], row["assistant_name"]): row
+                for row in result.weekly_quota_rows
+                if row.get("week_key") in eff_target_weeks and row.get("assistant_name")
+            }
+            if saved_rows and all(any(wk == w for (w, _an) in saved_rows) for wk in eff_target_weeks):
+                self._quota_rows = list(saved_rows.values())
+            else:
+                self._quota_rows = compute_schedule_summaries(
+                    state, result, adjacent_states=adj_states, target_week_keys=eff_target_weeks
+                )["weekly_quota_rows"]
         else:
-            rows = compute_schedule_summaries(
-                state, result, adjacent_states=self._adjacent_states(), target_week_keys=eff_target_weeks
-            )["weekly_quota_rows"]
+            cleaned_ca = {
+                c.id: list(result.clinic_assignments.get(c.id, []))
+                for c in state.active_clinics()
+            }
+            view_result = rebuild_result_after_manual_edits(
+                state,
+                result,
+                cleaned_ca,
+                adjacent_states=adj_states,
+                target_week_keys=eff_target_weeks,
+                validate_assignments=False,
+            )
             self._quota_rows = [
-                saved_rows.get((row["week_key"], row["assistant_name"]), row) for row in rows
+                row for row in view_result.weekly_quota_rows if row.get("week_key") in eff_target_weeks
             ]
         self._render_quota_table()
 
         sf_clinics, sf_row_cnt = compute_shortfall_totals(self._quota_rows)
+        all_gaps = [] if unsolved_focus else list(view_result.gaps)
+        shown_gaps = (
+            [g for g in all_gaps if week_key_for_date(g.date) == wk_focus]
+            if filter_wk
+            else sorted(all_gaps, key=lambda g: (0 if (wk_focus and week_key_for_date(g.date) == wk_focus) else 1, g.date, g.period))
+        )
+        gap_clinics, gap_seats = compute_gap_shortage_totals(shown_gaps)
 
-        self.kpi_labels["complete"].setText(f"{result.complete_clinics} / {result.total_clinics}")
-        self.kpi_labels["gaps"].setText(str(len(result.gaps)))
+        if unsolved_focus:
+            self.kpi_labels["complete"].setText("未納入本次求解")
+            self.kpi_labels["gaps"].setText("未求解")
+        else:
+            if filter_wk:
+                wk_clinics = [c for c in state.active_clinics() if week_key_for_date(c.date) == wk_focus]
+                wk_gap_ids = {g.task_id for g in shown_gaps if getattr(g, "task_type", "clinic") == "clinic"}
+                wk_complete = max(0, len(wk_clinics) - len(wk_gap_ids))
+                self.kpi_labels["complete"].setText(f"{wk_complete} / {len(wk_clinics)} 診")
+            else:
+                self.kpi_labels["complete"].setText(f"{view_result.complete_clinics} / {view_result.total_clinics} 診")
+            if gap_clinics > 0:
+                self.kpi_labels["gaps"].setText(
+                    f"{gap_clinics} 診（缺 {gap_seats} 人次）" if gap_seats > 0 else f"{gap_clinics} 診"
+                )
+            else:
+                self.kpi_labels["gaps"].setText("0 診")
         self.kpi_labels["shortfalls"].setText(f"{sf_clinics} 班（{sf_row_cnt} 筆）" if sf_clinics > 0 else "0 班")
         self.kpi_labels["conflicts"].setText(str(len(result.conflicts)))
         self.kpi_labels["opt"].setText(result.status_label)
@@ -706,7 +812,7 @@ class GapsTab(QtWidgets.QWidget):
                 self.conflict_table.setItem(r, c, it)
 
         # ---- Table 2: Clinic Gap Details ----
-        self._gaps = list(result.gaps)
+        self._gaps = shown_gaps
         self.gap_table.setRowCount(len(self._gaps))
         for r, g in enumerate(self._gaps):
             assigned_fmt = [
@@ -741,6 +847,8 @@ class GapsTab(QtWidgets.QWidget):
         if self._gaps:
             self.gap_table.selectRow(0)
             self._render_candidates(self._gaps[0])
+        elif unsolved_focus:
+            self._clear_candidates("ℹ️ 目前查看週次尚未納入本次局部求解，無缺口與差額統計。")
         else:
             self._clear_candidates("🎉 目前所有開診與職務皆已滿足最低人力與資格需求，無診次缺口。")
 
@@ -903,6 +1011,17 @@ class GapsTab(QtWidgets.QWidget):
             return
         self.on_solve_requested()
 
+    def _trigger_locate_selected_gap(self):
+        row = self.gap_table.currentRow()
+        if row < 0 and self._gaps:
+            row = 0
+        if 0 <= row < len(self._gaps):
+            cid = self._gaps[row].task_id
+            self.locate_gap_clinic_requested.emit(cid)
+            if self.on_locate_gap_clinic is not None:
+                return self.on_locate_gap_clinic(cid)
+        return None
+
     def _on_gap_selected(self) -> None:
         row = self.gap_table.currentRow()
         if 0 <= row < len(self._gaps):
@@ -910,6 +1029,8 @@ class GapsTab(QtWidgets.QWidget):
 
     def _clear_candidates(self, msg: str) -> None:
         self.gap_detail_lbl.setText(msg)
+        if hasattr(self, "btn_locate_gap_clinic"):
+            self.btn_locate_gap_clinic.setEnabled(False)
         clear_layout(self.cand_lay)
 
     def _render_candidates(self, gap: GapRecord) -> None:
@@ -920,6 +1041,8 @@ class GapsTab(QtWidgets.QWidget):
             f"缺口：{gap.summary}｜原因：{gap.reason}\n"
             f"當日休假人員：{off_info}"
         )
+        if hasattr(self, "btn_locate_gap_clinic"):
+            self.btn_locate_gap_clinic.setEnabled(True)
         if not gap.candidates:
             self.cand_lay.addWidget(QtWidgets.QLabel("暫無可自動推薦的備選人員，請於設定頁調整資格或檢視當日休假人員。"))
             return

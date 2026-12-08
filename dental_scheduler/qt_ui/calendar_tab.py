@@ -25,6 +25,7 @@ from dental_scheduler.models import (
     default_cycle_index_for_state,
     find_missing_weekly_offs,
     format_clinic_staff_requirement,
+    format_cycle_date_range,
     format_doctor_display,
     format_week_label,
     is_assistant_cycle_locked,
@@ -235,6 +236,7 @@ class CalendarTab(QtWidgets.QWidget):
         self._leave_click_mode: str = "scheduled_off"
         self._leave_override_reminder: str = ""
         self._last_leave_action_message: str = ""
+        self._roster_filter: str = "all"
         self._team_overview_user_resized: bool = False
         self._sizing_team_overview: bool = False
 
@@ -799,14 +801,40 @@ class CalendarTab(QtWidgets.QWidget):
         c_outer.addLayout(r2)
         p_lay.addWidget(ctrl_card)
 
+        # Roster Filter Bar (全部 / 未完成 / 已送出)
+        rf_row = QtWidgets.QHBoxLayout()
+        rf_row.setContentsMargins(2, 0, 2, 0)
+        rf_row.setSpacing(6)
+        rf_lbl = QtWidgets.QLabel("名單篩選：")
+        rf_lbl.setStyleSheet("font-size:8.5pt; font-weight:700; color:#475569;")
+        rf_row.addWidget(rf_lbl)
+        self.btn_roster_filter_all = QtWidgets.QPushButton("全部 (0)")
+        self.btn_roster_filter_incomplete = QtWidgets.QPushButton("未完成 (0)")
+        self.btn_roster_filter_submitted = QtWidgets.QPushButton("已送出 (0)")
+        for key_f, btn_f in (
+            ("all", self.btn_roster_filter_all),
+            ("incomplete", self.btn_roster_filter_incomplete),
+            ("submitted", self.btn_roster_filter_submitted),
+        ):
+            btn_f.setCheckable(True)
+            btn_f.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+            btn_f.clicked.connect(lambda _c=False, k=key_f: self._set_roster_filter(k))
+            rf_row.addWidget(btn_f)
+        self.btn_roster_filter_all.setChecked(True)
+        rf_hint = QtWidgets.QLabel("未鎖定自動上浮、已鎖定下沉（捲動可看全部，點姓名切換並定位缺週）")
+        rf_hint.setStyleSheet("font-size:8.2pt; color:#64748B;")
+        rf_row.addWidget(rf_hint)
+        rf_row.addStretch(1)
+        p_lay.addLayout(rf_row)
+
         # Compact Team Leave Overview Table (glanceable 4-col status for all regular active assistants)
         self.team_leave_overview_table = QtWidgets.QTableWidget(0, 4)
         self.team_leave_overview_table.setHorizontalHeaderLabels(
-            ["助理姓名", "狀態", "🟣 紫色排休", "🔴 紅色特休"]
+            ["助理姓名", "狀態（含缺少週次）", "🟣 紫色排休", "🔴 紅色特休"]
         )
         self.team_leave_overview_table.setMinimumWidth(0)
-        self.team_leave_overview_table.setMinimumHeight(72)
-        self.team_leave_overview_table.setMaximumHeight(132)
+        self.team_leave_overview_table.setMinimumHeight(76)
+        self.team_leave_overview_table.setMaximumHeight(124)
         self.team_leave_overview_table.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding,
             QtWidgets.QSizePolicy.Policy.Fixed,
@@ -824,7 +852,7 @@ class CalendarTab(QtWidgets.QWidget):
         overview_hdr = self.team_leave_overview_table.horizontalHeader()
         overview_hdr.setMinimumSectionSize(76)
         overview_hdr.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
-        overview_hdr.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        overview_hdr.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.Interactive)
         overview_hdr.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.Interactive)
         overview_hdr.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeMode.Interactive)
         overview_hdr.setStretchLastSection(True)
@@ -1249,8 +1277,7 @@ class CalendarTab(QtWidgets.QWidget):
             cb.clear()
             sel_pos = 0
             for idx, c_i in enumerate(c_idxs):
-                cs, ce = cycle_date_range(c_i)
-                cb.addItem(f"第 {c_i} 週期 ({cs.month}/{cs.day}–{ce.month}/{ce.day})", c_i)
+                cb.addItem(f"第 {c_i} 週期｜{format_cycle_date_range(c_i)}", c_i)
                 if c_i == self._active_cycle:
                     sel_pos = idx
             cb.setCurrentIndex(sel_pos)
@@ -1725,39 +1752,101 @@ class CalendarTab(QtWidgets.QWidget):
         self._unlocked_chip_row_widget.setVisible(unlocked_cnt > 0)
         self._locked_chip_row_widget.setVisible(locked_cnt > 0)
 
+    def _set_roster_filter(self, mode: str) -> None:
+        self._roster_filter = mode if mode in ("all", "incomplete", "submitted") else "all"
+        self._refresh_team_leave_overview()
+
+    def _update_roster_filter_styles(self) -> None:
+        if not hasattr(self, "btn_roster_filter_all"):
+            return
+        mapping = (
+            ("all", self.btn_roster_filter_all),
+            ("incomplete", self.btn_roster_filter_incomplete),
+            ("submitted", self.btn_roster_filter_submitted),
+        )
+        for key_f, btn_f in mapping:
+            is_on = self._roster_filter == key_f
+            btn_f.blockSignals(True)
+            btn_f.setChecked(is_on)
+            btn_f.blockSignals(False)
+            if is_on:
+                btn_f.setStyleSheet(
+                    "QPushButton { background:#007AFF; color:#FFFFFF; border:1px solid #007AFF; "
+                    "border-radius:7px; padding:3px 10px; font-size:8.3pt; font-weight:700; }"
+                )
+            else:
+                btn_f.setStyleSheet(
+                    "QPushButton { background:#F5F5F7; color:#1D1D1F; border:1px solid #E5E5EA; "
+                    "border-radius:7px; padding:3px 10px; font-size:8.3pt; font-weight:600; }"
+                    "QPushButton:hover { background:#EBEBF0; }"
+                )
+
     def _refresh_team_leave_overview(self) -> None:
         """Refresh the compact team leave overview table and Doctor-page summary pill."""
         state = self.get_state()
         c_idx = max(1, int(self._active_cycle or 1))
         c_start, c_end = cycle_date_range(c_idx)
         c_start_str, c_end_str = c_start.isoformat(), c_end.isoformat()
+        cyc_weeks = weeks_in_cycle(c_idx)
+
+        raw_regular = [a for a in state.active_assistants() if not getattr(a, "is_trainee", False)]
+        meta_by_name: dict[str, tuple[bool, int, int, list[str]]] = {}
+        for a in raw_regular:
+            locked_a = is_assistant_cycle_locked(state, a.name, c_idx)
+            done_wks, total_wks, miss_wks = assistant_cycle_off_progress(state, a, c_idx)
+            meta_by_name[a.name] = (locked_a, done_wks, total_wks, list(miss_wks))
 
         regular_assistants = sorted(
-            [a for a in state.active_assistants() if not getattr(a, "is_trainee", False)],
-            key=lambda a: is_assistant_cycle_locked(state, a.name, c_idx),
+            raw_regular,
+            key=lambda a: (
+                1 if meta_by_name[a.name][0] else 0,
+                0 if meta_by_name[a.name][1] < meta_by_name[a.name][2] else 1,
+                a.name,
+            ),
         )
 
-        locked_count = 0
+        locked_count = sum(1 for a in regular_assistants if meta_by_name[a.name][0])
+        incomplete_count = len(regular_assistants) - locked_count
+        if hasattr(self, "btn_roster_filter_all"):
+            self.btn_roster_filter_all.setText(f"全部 ({len(regular_assistants)})")
+            self.btn_roster_filter_incomplete.setText(f"未完成 ({incomplete_count})")
+            self.btn_roster_filter_submitted.setText(f"已送出 ({locked_count})")
+            self._update_roster_filter_styles()
+
+        if self._roster_filter == "incomplete":
+            visible_assistants = [a for a in regular_assistants if not meta_by_name[a.name][0]]
+        elif self._roster_filter == "submitted":
+            visible_assistants = [a for a in regular_assistants if meta_by_name[a.name][0]]
+        else:
+            visible_assistants = regular_assistants
+
         total_sched_days = 0
         total_annual_days = 0
+        for a in regular_assistants:
+            total_sched_days += sum(
+                1 for d in a.scheduled_off_dates if c_start_str <= d <= c_end_str
+            )
+            total_annual_days += sum(
+                1 for d in a.annual_leave_dates if c_start_str <= d <= c_end_str
+            )
 
         if hasattr(self, "team_leave_overview_table"):
             tbl = self.team_leave_overview_table
             tbl.blockSignals(True)
-            tbl.setRowCount(len(regular_assistants))
+            tbl.setRowCount(len(visible_assistants))
+            hdr_h = tbl.horizontalHeader().height() or 26
+            shown_rows = min(4, max(1, len(visible_assistants)))
+            tbl.setFixedHeight(min(124, max(76, hdr_h + 23 * shown_rows + 6)))
             selected_row = -1
-            for row, a in enumerate(regular_assistants):
-                locked_a = is_assistant_cycle_locked(state, a.name, c_idx)
-                if locked_a:
-                    locked_count += 1
+            for row, a in enumerate(visible_assistants):
+                locked_a, done_wks, total_wks, miss_wks = meta_by_name[a.name]
+                miss_w_labels = [f"W{cyc_weeks.index(mw) + 1}" for mw in miss_wks if mw in cyc_weeks]
                 sched_dates = sorted(
                     d for d in a.scheduled_off_dates if c_start_str <= d <= c_end_str
                 )
                 annual_dates = sorted(
                     d for d in a.annual_leave_dates if c_start_str <= d <= c_end_str
                 )
-                total_sched_days += len(sched_dates)
-                total_annual_days += len(annual_dates)
 
                 if a.name == self._selected_assistant_name:
                     selected_row = row
@@ -1771,11 +1860,19 @@ class CalendarTab(QtWidgets.QWidget):
                     QtGui.QBrush(QtGui.QColor("#94A3B8" if locked_a else "#0F172A"))
                 )
 
-                status_text = "🔒 已鎖定" if locked_a else "⏳ 未鎖定"
+                if locked_a:
+                    status_text = "🔒 已送出（已鎖定）"
+                    status_col = "#64748B"
+                elif done_wks >= total_wks:
+                    status_text = "📝 已填完・未送出（未鎖定）"
+                    status_col = "#047857"
+                else:
+                    miss_str = "、".join(miss_w_labels) if miss_w_labels else f"{total_wks - done_wks} 週"
+                    status_text = f"⏳ 未完成・缺 {miss_str}（未鎖定）"
+                    status_col = "#B45309"
                 it_status = QtWidgets.QTableWidgetItem(status_text)
-                it_status.setForeground(
-                    QtGui.QBrush(QtGui.QColor("#64748B" if locked_a else "#B45309"))
-                )
+                it_status.setForeground(QtGui.QBrush(QtGui.QColor(status_col)))
+                it_status.setToolTip(status_text)
 
                 sched_list = "、".join(format_short_date(d) for d in sched_dates)
                 if locked_a and len(sched_dates) < 4:
@@ -1813,18 +1910,15 @@ class CalendarTab(QtWidgets.QWidget):
                 tbl.selectRow(selected_row)
             else:
                 tbl.clearSelection()
+            if incomplete_count > 0 and (
+                selected_row < 0 or meta_by_name[visible_assistants[selected_row].name][0]
+            ):
+                tbl.verticalScrollBar().setValue(0)
+            tbl.resizeColumnToContents(0)
+            tbl.resizeColumnToContents(1)
+            tbl.setColumnWidth(1, max(195, tbl.columnWidth(1) + 20))
             tbl.blockSignals(False)
             QtCore.QTimer.singleShot(0, self._center_team_overview_split)
-        else:
-            for a in regular_assistants:
-                if is_assistant_cycle_locked(state, a.name, c_idx):
-                    locked_count += 1
-                total_sched_days += sum(
-                    1 for d in a.scheduled_off_dates if c_start_str <= d <= c_end_str
-                )
-                total_annual_days += sum(
-                    1 for d in a.annual_leave_dates if c_start_str <= d <= c_end_str
-                )
 
         if hasattr(self, "team_leave_summary_btn"):
             self.team_leave_summary_btn.setText(
@@ -1864,7 +1958,15 @@ class CalendarTab(QtWidgets.QWidget):
         if item is not None:
             name = item.data(QtCore.Qt.ItemDataRole.UserRole) or item.text()
             if name:
-                self.select_assistant(str(name))
+                nm_str = str(name)
+                self.select_assistant(nm_str)
+                state = self.get_state()
+                asst = state.assistants.get(nm_str)
+                if asst is not None and not getattr(asst, "is_trainee", False):
+                    _d, _t, miss_wks = assistant_cycle_off_progress(state, asst, self._active_cycle)
+                    if miss_wks:
+                        mon_iso = (dt.date.fromisoformat(miss_wks[0]) + dt.timedelta(days=1)).isoformat()
+                        self.set_selected_date(mon_iso)
 
     def _on_team_overview_cell_activated(self, row: int, _col: int) -> None:
         tbl = self.team_leave_overview_table
@@ -2538,16 +2640,8 @@ class CalendarTab(QtWidgets.QWidget):
             hol_lbl = wmap["hol_lbl"]
             badge_lbl = wmap["badge_lbl"]
 
-            # Lock indicator
-            if wk_locked and not is_sun:
-                lock_lbl.setText("已鎖定")
-                lock_lbl.setStyleSheet(
-                    f"font-size:7pt; font-weight:700; color:#C2410C; background:{COLORS['locked_bg']}; "
-                    f"border:1px solid {COLORS['locked_border']}; border-radius:2px; padding:0px 3px;"
-                )
-                lock_lbl.setVisible(True)
-            else:
-                lock_lbl.setVisible(False)
+            # Lock indicator kept centralized on assistant name & cycle bar (no per-cell repetition)
+            lock_lbl.setVisible(False)
 
             # National holiday label
             if is_hol:
@@ -2664,7 +2758,7 @@ class CalendarTab(QtWidgets.QWidget):
             + ("  [試排資料]" if state.is_trial_demo_data else "")
         )
         self.ws_cycle_lbl.setText(
-            f"<b>第 {c_idx} 週期</b> ({c_start.month}/{c_start.day}–{c_end.month}/{c_end.day})<br>"
+            f"<b>第 {c_idx} 週期</b> ({format_cycle_date_range(c_idx)})<br>"
             f"本週（日～六）：<b>{ws.year}/{ws.month:02d}/{ws.day:02d}（日）～ {we.year}/{we.month:02d}/{we.day:02d}（六）</b>"
         )
 
