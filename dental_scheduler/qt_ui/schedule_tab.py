@@ -264,6 +264,7 @@ class ManualClinicCellEditorDialog(QtWidgets.QDialog):
         on_undo: Optional[Callable[[], bool]] = None,
         can_undo: Optional[Callable[[], bool]] = None,
         on_state_changed: Optional[Callable[[bool], None]] = None,
+        on_coordinate_leave: Optional[Callable[[str, str], None]] = None,
     ):
         super().__init__(parent)
         self.get_state = get_state
@@ -276,6 +277,7 @@ class ManualClinicCellEditorDialog(QtWidgets.QDialog):
         self.on_undo = on_undo
         self.can_undo = can_undo
         self.on_state_changed = on_state_changed
+        self.on_coordinate_leave = on_coordinate_leave
         self._detail_expanded = False
         self._detail_full_text = ""
 
@@ -303,7 +305,7 @@ class ManualClinicCellEditorDialog(QtWidgets.QDialog):
         lay.addWidget(self.header_lbl)
 
         tip_lbl = QtWidgets.QLabel(
-            "💡 規則到就提醒、絕不鎖死人工調班：綠「可直接補位」直接填入；黃「規則提醒」會在旁列出超限／重疊／不上晚診／跨醫師等提醒，點「⚠ 仍要排入」確認即可排入；紫「需先解除請假」先解除請假再重檢；僅固定休診或停用人員不可指派。"
+            "💡 規則到就提醒、絕不鎖死人工調班：綠「可直接補位」直接填入；黃「規則提醒」會在旁列出超限／重疊／不上晚診／跨醫師等提醒，點「⚠ 仍要排入」確認即可排入；紫「已排休／請假」點選可前往「助理排假月曆」協調排假日期；僅固定休診或停用人員不可指派。"
         )
         tip_lbl.setWordWrap(True)
         tip_lbl.setStyleSheet(
@@ -573,6 +575,53 @@ class ManualClinicCellEditorDialog(QtWidgets.QDialog):
         self.refresh_view()
         return True
 
+    def coordinate_leave_in_calendar(self, assistant_name: str, leave_info: Optional[dict]) -> bool:
+        """Prompt that the assistant has leave on this date and jump to CalendarTab to coordinate it."""
+        state = self.get_state()
+        if state.finalized:
+            show_finalized_locked_info(self, "月份已定案鎖死", "本月班表已定案鎖死，無法調整排假日期。")
+            return False
+        clinic = state.get_clinic(self.clinic_id)
+        d_iso = str((leave_info or {}).get("date") or (clinic.date if clinic else ""))
+        has_off = bool((leave_info or {}).get("has_scheduled_off"))
+        has_ann = bool((leave_info or {}).get("has_annual_leave"))
+        if has_off and has_ann:
+            leave_kind = "排休與特休"
+        elif has_off:
+            leave_kind = "排休"
+        elif has_ann:
+            leave_kind = "特休"
+        else:
+            leave_kind = "請假／不可排時段"
+        d_disp = f"{format_short_date(d_iso)}（{d_iso}）" if d_iso else "當日"
+        if popups_enabled(self):
+            if self.on_coordinate_leave is None:
+                QtWidgets.QMessageBox.information(
+                    self,
+                    f"該助理當日{leave_kind}",
+                    f"「{assistant_name}」在 {d_disp}已有{leave_kind}，無法直接排入本診。\n\n"
+                    "請前往「🗓️ 助理排假月曆」協調排假日期。",
+                )
+                return False
+            box = QtWidgets.QMessageBox(self)
+            box.setIcon(QtWidgets.QMessageBox.Icon.Information)
+            box.setWindowTitle(f"該助理當日{leave_kind}")
+            box.setText(
+                f"「{assistant_name}」在 {d_disp}已有{leave_kind}，無法直接排入本診。\n\n"
+                "是否前往「🗓️ 助理排假月曆」協調排假日期？"
+            )
+            go_btn = box.addButton("🗓️ 前往助理排假畫面", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+            box.addButton("取消", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(go_btn)
+            box.exec()
+            if box.clickedButton() is not go_btn:
+                return False
+        if self.on_coordinate_leave is None:
+            return False
+        self.accept()
+        self.on_coordinate_leave(assistant_name, d_iso)
+        return True
+
     def _toggle_reason_detail(self) -> None:
         self._detail_expanded = not self._detail_expanded
         self.btn_expand_detail.setText("收合詳情" if self._detail_expanded else "展開詳情")
@@ -755,7 +804,7 @@ class ManualClinicCellEditorDialog(QtWidgets.QDialog):
                 coord_msgs = (c["overridable_rule_errors"] + c["soft_warnings"]) or c["reminders"]
                 rem_txt = "⚠ 規則提醒：" + "；".join(coord_msgs)
             elif cat == "coordinate_leave":
-                rem_txt = "📞 需先解除請假：" + "；".join(c["leave_errors"] or c["reminders"])
+                rem_txt = "📞 該助理排休／請假：" + "；".join(c["leave_errors"] or c["reminders"])
             else:
                 rem_txt = "⛔ 不可指派：" + "；".join(c["absolute_hard_errors"] or c["reminders"])
 
@@ -768,8 +817,10 @@ class ManualClinicCellEditorDialog(QtWidgets.QDialog):
                     it.setToolTip(rem_txt)
                 if cat == "available":
                     it.setBackground(QtGui.QColor("#ECFDF5"))
-                elif cat in ("coordinate_now", "coordinate_leave"):
+                elif cat == "coordinate_now":
                     it.setBackground(QtGui.QColor(COLORS["warning_soft"]))
+                elif cat == "coordinate_leave":
+                    it.setBackground(QtGui.QColor("#FAF5FF"))
                 else:
                     it.setBackground(QtGui.QColor("#F8FAFC"))
                     it.setForeground(QtGui.QColor(COLORS["text_muted"]))
@@ -794,14 +845,14 @@ class ManualClinicCellEditorDialog(QtWidgets.QDialog):
                     lambda _chk=False, a_nm=nm, rems=list(coord_msgs): self._on_add_clicked(a_nm, rems, allow_override=True)
                 )
             elif cat == "coordinate_leave":
-                add_btn = QtWidgets.QPushButton("📞 先解除請假並重檢")
+                add_btn = QtWidgets.QPushButton("🗓️ 前往協調排假")
                 add_btn.setStyleSheet(
                     "QPushButton { background:#F3E8FF; color:#6B21A8; border:1px solid #D8B4FE; font-weight:700; padding:2px 8px; border-radius:4px; }"
                 )
                 add_btn.setEnabled(in_coverage and slot_ok and not state.finalized)
-                add_btn.setToolTip("必須先解除該日請假並重新檢查，不能直接填入")
+                add_btn.setToolTip("該助理當日已排休／請假，點選前往「助理排假月曆」協調排假日期")
                 add_btn.clicked.connect(
-                    lambda _chk=False, a_nm=nm, linfo=c["leave_release_info"]: self.release_leave_and_recheck(a_nm, linfo)
+                    lambda _chk=False, a_nm=nm, linfo=c["leave_release_info"]: self.coordinate_leave_in_calendar(a_nm, linfo)
                 )
             else:
                 add_btn = QtWidgets.QPushButton("⛔ 不可指派")
@@ -829,6 +880,7 @@ class ScheduleTab(QtWidgets.QWidget):
         on_print_preview: Optional[Callable[..., None]] = None,
         on_manual_result_updated: Optional[Callable[[ScheduleResult], None]] = None,
         on_open_gaps: Optional[Callable[[Optional[str]], None]] = None,
+        on_coordinate_leave: Optional[Callable[[str, str], None]] = None,
     ):
         super().__init__()
         self.get_state = get_state
@@ -837,6 +889,7 @@ class ScheduleTab(QtWidgets.QWidget):
         self.on_print_preview = on_print_preview
         self.on_manual_result_updated = on_manual_result_updated
         self.on_open_gaps = on_open_gaps
+        self.on_coordinate_leave = on_coordinate_leave
 
         self._loaded_ym: tuple[int, int] = (0, 0)
         self._selected_cycle: int = 1
@@ -2318,6 +2371,7 @@ class ScheduleTab(QtWidgets.QWidget):
             on_undo=self.undo_last_manual_edit,
             can_undo=lambda: bool(self._manual_undo_stack),
             on_state_changed=self.on_state_changed,
+            on_coordinate_leave=self.on_coordinate_leave,
         )
         if show_modal:
             dlg.exec()

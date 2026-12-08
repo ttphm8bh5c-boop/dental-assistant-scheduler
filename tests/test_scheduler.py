@@ -11891,6 +11891,128 @@ class TestV13ManualGridEditing(unittest.TestCase):
                 win.close()
                 win.deleteLater()
 
+    def test_cell_editor_purple_leave_redirects_to_calendar_without_mutating(self):
+        import sys
+        from unittest import mock
+        from PySide6 import QtWidgets
+        from dental_scheduler.models import (
+            AppState,
+            Assistant,
+            DoctorRule,
+            add_clinic_session,
+            save_state,
+            week_workdates_mon_sat,
+            weeks_in_cycle,
+        )
+        from dental_scheduler.qt_ui.main_window import MainWindow
+        from dental_scheduler.solver import rebuild_result_after_manual_edits
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            w1_dates = week_workdates_mon_sat("2026-12-27")
+            target_date = w1_dates[1]  # 2026-12-29 (Tue, cross-year inside 2027-01 cycle 1)
+            st = AppState(
+                year=2027,
+                month=1,
+                is_demo_data=False,
+                pending_dates=[],
+                assistants={
+                    "Lily": Assistant(
+                        name="Lily",
+                        active=True,
+                        is_independent=True,
+                        can_evening=True,
+                        qualified_doctors=["K"],
+                        scheduled_off_dates=[target_date],
+                    ),
+                    "Emily": Assistant(
+                        name="Emily",
+                        active=True,
+                        is_independent=True,
+                        can_evening=True,
+                        qualified_doctors=["K"],
+                    ),
+                },
+                doctor_rules={
+                    "K": DoctorRule(code="K", name="郭俊良", color="#2563EB", min_staff=2, desired_staff=2, min_independent=1),
+                },
+                clinics=[],
+                unavailabilities=[],
+            )
+            c_eve = add_clinic_session(st, target_date, "EVE", "K", "18:00", "21:00")
+            cyc1_weeks = weeks_in_cycle(1)
+            res = rebuild_result_after_manual_edits(
+                st, None, {c_eve.id: ["Emily"]}, target_week_keys=cyc1_weeks
+            )
+            st.last_result = res.to_dict()
+            save_state(st, str(root / "state.json"))
+
+            win = MainWindow(state_dir=root, auto_solve_on_empty=False, show_error_popup=False)
+            try:
+                # Simulate restrictive roster filter & open settings dialog before redirect
+                win.calendar_tab._set_roster_filter("incomplete")
+                win.settings_dialog.show()
+                app.processEvents()
+
+                dlg = win.schedule_tab.open_clinic_cell_editor(c_eve.id, show_modal=False)
+                self.assertIsNotNone(dlg)
+                try:
+                    lily_row = -1
+                    for r in range(dlg.cand_table.rowCount()):
+                        it0 = dlg.cand_table.item(r, 0)
+                        if it0 is not None and it0.text().startswith("Lily"):
+                            lily_row = r
+                            break
+                    self.assertGreaterEqual(lily_row, 0)
+                    rem_it = dlg.cand_table.item(lily_row, 2)
+                    self.assertIsNotNone(rem_it)
+                    self.assertTrue(rem_it.text().startswith("📞"))
+                    btn = dlg.cand_table.cellWidget(lily_row, 3)
+                    self.assertIsInstance(btn, QtWidgets.QPushButton)
+                    self.assertEqual(btn.text(), "🗓️ 前往協調排假")
+
+                    # Clicking purple button does NOT delete leave and does NOT force-assign Lily
+                    btn.click()
+                    app.processEvents()
+                    self.assertIn(target_date, win.state.assistants["Lily"].scheduled_off_dates)
+                    self.assertNotIn("Lily", win.result.clinic_assignments.get(c_eve.id, []))
+                    self.assertIs(win.tabs.currentWidget(), win.calendar_tab)
+                    self.assertEqual(win.calendar_tab._calendar_mode, "assistant")
+                    self.assertEqual(win.calendar_tab.get_selected_date(), target_date)
+                    self.assertEqual(win.calendar_tab._selected_assistant_name, "Lily")
+                    self.assertEqual(win.calendar_tab._roster_filter, "all")
+                    self.assertFalse(win.settings_dialog.isVisible())
+                finally:
+                    dlg.close()
+                    dlg.deleteLater()
+
+                # When popup is enabled and user clicks 取消, stay on ScheduleTab and keep leave untouched
+                win.tabs.setCurrentWidget(win.schedule_tab)
+                win.show_error_popup = True
+                dlg2 = win.schedule_tab.open_clinic_cell_editor(c_eve.id, show_modal=False)
+                self.assertIsNotNone(dlg2)
+                try:
+                    with mock.patch("dental_scheduler.qt_ui.schedule_tab.QtWidgets.QMessageBox") as mock_mb:
+                        fake_box = mock_mb.return_value
+                        go_btn = object()
+                        cancel_btn = object()
+                        fake_box.addButton.side_effect = [go_btn, cancel_btn]
+                        fake_box.clickedButton.return_value = cancel_btn
+                        ok = dlg2.coordinate_leave_in_calendar(
+                            "Lily",
+                            {"date": target_date, "has_scheduled_off": True, "has_annual_leave": False},
+                        )
+                        self.assertFalse(ok)
+                        self.assertIn(target_date, win.state.assistants["Lily"].scheduled_off_dates)
+                        self.assertIs(win.tabs.currentWidget(), win.schedule_tab)
+                finally:
+                    dlg2.close()
+                    dlg2.deleteLater()
+            finally:
+                win.close()
+                win.deleteLater()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

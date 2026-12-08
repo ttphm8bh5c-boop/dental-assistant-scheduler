@@ -32,6 +32,7 @@ CHANGELOG_BULLETS: tuple[str, ...] = (
     "三、AI 排完交還人工微調",
     "• 解完後 AI 不再介入，由「我是老闆」點格子調班補人，系統即時算出目前排班情形並溫馨提醒（週日／週六晚診除外）",
     "—",
+    "• v1.4.1 紫色排休協調引導：單診格調班點選紫色排休／請假助理時，改為提示並一鍵跳轉至「助理排假月曆」聚焦該助理與日期，不再直接刪除排休或硬排。",
     "• v1.4 人工點格調班與即時復原：點選任一門診格即可填入／移人／換人，附復原鍵與 A4 直式每週一頁 PDF／Excel 預覽列印。",
     "• v1.2 導引式入口與密碼驗證：首頁「我是助理／我是老闆」分流、4/8 位數密碼登入、助理選單黑／灰顏色提示已鎖狀態與跨月名單密碼自動同步。",
     "• v1.1 人性化排休、特休與值日生：強制每週必留至少 1 天排休（0 早＋晚拆班）、特休固定折抵 2 診，並於班表與 A4 直式 PDF／Excel 最底列保留「值日生：」手寫格。",
@@ -220,7 +221,7 @@ class StartupSplashScreen(QtWidgets.QWidget):
         )
         body_lay.addWidget(self.subtitle_label, 0, QtCore.Qt.AlignmentFlag.AlignCenter)
 
-        self.meta_label = QtWidgets.QLabel("版本 1.4  ｜  作者：羅崇晉")
+        self.meta_label = QtWidgets.QLabel("版本 1.4.1  ｜  作者：羅崇晉")
         self.meta_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.meta_label.setStyleSheet(
             f'font-family: "{font_family}"; font-size: 9pt; color: #475569;'
@@ -236,7 +237,7 @@ class StartupSplashScreen(QtWidgets.QWidget):
         cl_lay.setContentsMargins(12, 8, 12, 8)
         cl_lay.setSpacing(4)
 
-        self.changelog_title_label = QtWidgets.QLabel("📋 排班規則開宗明義（v1.4）")
+        self.changelog_title_label = QtWidgets.QLabel("📋 排班規則開宗明義（v1.4.1）")
         self.changelog_title_label.setStyleSheet(
             f'font-family: "{font_family}"; font-size: 9.5pt; font-weight: 700; color: #0F172A; '
             "border: none; background: transparent;"

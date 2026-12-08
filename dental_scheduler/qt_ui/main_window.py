@@ -710,6 +710,7 @@ class MainWindow(QtWidgets.QMainWindow):
             on_print_preview=None,
             on_manual_result_updated=self.apply_manual_result,
             on_open_gaps=lambda wk=None: self.open_gaps_tab(wk),
+            on_coordinate_leave=self.jump_to_assistant_leave_calendar,
         )
         self.schedule_tab.print_week_requested.connect(self.jump_to_print_preview)
         if hasattr(self.calendar_tab, "cycle_changed"):
@@ -962,6 +963,27 @@ class MainWindow(QtWidgets.QMainWindow):
         wk = week_key_for_date(week_key)
         c_idx = cycle_index_for_date(wk)
         self.open_print_preview(focus_week_key=wk, week_keys=weeks_in_cycle(c_idx))
+
+    def jump_to_assistant_leave_calendar(self, assistant_name: str, date_str: str) -> None:
+        """Switch to CalendarTab focused on `assistant_name` and `date_str` to coordinate leave."""
+        d_iso = ""
+        if date_str:
+            try:
+                d_iso = dt.date.fromisoformat(str(date_str).strip()).isoformat()
+            except ValueError:
+                d_iso = ""
+        if not d_iso:
+            d_iso = str(self._selected_date or "")
+        if hasattr(self, "settings_dialog") and self.settings_dialog.isVisible():
+            self.settings_dialog.hide()
+        if d_iso:
+            c_idx = cycle_index_for_date(d_iso)
+            self._selected_date = d_iso
+            self._on_active_cycle_changed(c_idx)
+        self.tabs.setCurrentWidget(self.calendar_tab)
+        self.calendar_tab.focus_assistant_leave_date(assistant_name, d_iso)
+        self.raise_()
+        self.activateWindow()
 
     # ------------------------------------------------------------------
     # Cross-Month Data Import (12月 / 2月)

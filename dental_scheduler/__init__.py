@@ -1,6 +1,6 @@
 """Dental Assistant Smart Scheduling System (Jan 2027)."""
 
-__version__ = "1.4"
+__version__ = "1.4.1"
 
 from dental_scheduler.exporter import export_schedule_to_excel
 from dental_scheduler.models import (

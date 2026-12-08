@@ -379,6 +379,34 @@ class CalendarTab(QtWidgets.QWidget):
             self._render_leave_calendar()
             self._render_weekly_summary_panel()
 
+    def focus_assistant_leave_date(self, assistant_name: str, date_str: str) -> None:
+        """Switch to assistant leave mode, clear restrictive filters, and focus `assistant_name` + `date_str`."""
+        if self._calendar_mode != "assistant":
+            self.set_calendar_mode("assistant")
+        if hasattr(self, "chk_batch_select") and self.chk_batch_select.isChecked():
+            self.chk_batch_select.setChecked(False)
+        self._roster_filter = "all"
+        if date_str:
+            try:
+                iso = dt.date.fromisoformat(str(date_str).strip()).isoformat()
+            except ValueError:
+                iso = ""
+            if iso:
+                self.set_selected_date(iso)
+        state = self.get_state()
+        if assistant_name in state.assistants:
+            self.select_assistant(assistant_name)
+        if hasattr(self, "team_leave_overview_table") and assistant_name:
+            tbl = self.team_leave_overview_table
+            for r in range(tbl.rowCount()):
+                it0 = tbl.item(r, 0)
+                if it0 is not None and it0.data(QtCore.Qt.ItemDataRole.UserRole) == assistant_name:
+                    tbl.blockSignals(True)
+                    tbl.selectRow(r)
+                    tbl.scrollToItem(it0, QtWidgets.QAbstractItemView.ScrollHint.PositionAtCenter)
+                    tbl.blockSignals(False)
+                    break
+
     def set_doctor_filter(self, code: str, enabled: bool) -> None:
         if code in self.doctor_filter_checks:
             self.doctor_filter_checks[code].setChecked(enabled)

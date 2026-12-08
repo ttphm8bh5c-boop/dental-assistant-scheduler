@@ -739,7 +739,7 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
         # BOTTOM: God's Eye role button (Deep Blue / Emerald theme)
         self.btn_role_leader = QtWidgets.QPushButton(
             "💼 我是老闆\n"
-            "進入 v1.4 全診所班表總覽與彈性調度畫面，AI 排完後自由點格微調"
+            "進入 v1.4.1 全診所班表總覽與彈性調度畫面，AI 排完後自由點格微調"
         )
         self.btn_role_leader.setMinimumHeight(104)
         self.btn_role_leader.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
@@ -1759,7 +1759,7 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
         dlg = _PinPromptDialog(
             self,
             title="老闆身份驗證",
-            subtitle="請輸入老闆 8 位數密碼，驗證成功後即可進入 v1.4 完整排班畫面。",
+            subtitle="請輸入老闆 8 位數密碼，驗證成功後即可進入 v1.4.1 完整排班畫面。",
             expected_len=8,
             verify_fn=self._verify_leader_credential,
             accent_color="#047857",
