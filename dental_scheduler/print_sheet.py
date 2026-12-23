@@ -566,8 +566,11 @@ def _render_period_block_html(
         f'<table class="inner-period">'
         f'<tr>{"".join(hdr_cells)}</tr>'
         f'<tr class="staff-row">{"".join(body_cells)}</tr>'
-        f'<tr><td class="role-row" colspan="{colspan}">'
+        f'<tr><td class="role-row role-row-duty" colspan="{colspan}">'
         f'<span class="role-lbl">值日生：</span>'
+        f'</td></tr>'
+        f'<tr><td class="role-row role-row-counter" colspan="{colspan}">'
+        f'<span class="role-lbl">櫃檯：</span>'
         f'</td></tr>'
         f'</table>'
     )
@@ -915,6 +918,10 @@ def generate_printable_html(
     font-size: 9.5px;
   }}
   .role-lbl {{ font-weight: 700; color: #1E293B; }}
+  .role-row-duty {{ border-bottom: 1px solid #CBD5E1; height: 20px; padding: 2px 5px; }}
+  .role-row-counter {{ border-top: 1px solid #CBD5E1; height: 20px; padding: 2px 5px; }}
+  .compact-sat-eve .role-row-duty,
+  .compact-sat-eve .role-row-counter {{ height: 18px; padding: 1px 4px; }}
   .sat-summary-box {{
     padding: 4px 5px;
     background: #FFFFFF;
@@ -1097,8 +1104,8 @@ def _qt_doctor_cell_html(
 def _qt_summary_table_html(items: list[dict[str, Any]], placement: str) -> str:
     half = (len(items) + 1) // 2
     sum_rows: list[str] = []
-    font_sz = "8.4pt" if placement == "sat_eve" else "9.5pt"
-    pad = "3px 4px" if placement == "sat_eve" else "4px 8px"
+    font_sz = "7.5pt" if placement == "sat_eve" else "9.5pt"
+    pad = "2px 3px" if placement == "sat_eve" else "4px 8px"
     for r_i in range(half):
         left_it = items[r_i]
         right_it = items[r_i + half] if (r_i + half) < len(items) else None
@@ -1134,10 +1141,10 @@ def _qt_summary_table_html(items: list[dict[str, Any]], placement: str) -> str:
             b_bot = "none" if is_last else "1px dotted #CBD5E1"
             sum_rows.append(
                 f'<tr>'
-                f'<td width="50%" valign="top" style="font-size:{font_sz}; line-height:1.25; padding:{pad}; '
+                f'<td width="50%" valign="top" style="font-size:{font_sz}; line-height:1.15; padding:{pad}; '
                 f'border-right:1px dotted #CBD5E1; border-bottom:{b_bot};">'
                 f'{_fmt_cell(left_it)}</td>'
-                f'<td width="50%" valign="top" style="font-size:{font_sz}; line-height:1.25; padding:{pad}; border-bottom:{b_bot};">'
+                f'<td width="50%" valign="top" style="font-size:{font_sz}; line-height:1.15; padding:{pad}; border-bottom:{b_bot};">'
                 f'{_fmt_cell(right_it)}</td>'
                 f'</tr>'
             )
@@ -1154,9 +1161,9 @@ def _qt_summary_table_html(items: list[dict[str, Any]], placement: str) -> str:
             '</table>'
         )
     return (
-        '<table width="100%" cellspacing="0" cellpadding="1" style="border-collapse:collapse;">'
+        '<table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">'
         '<tr><td colspan="2" bgcolor="#F1F5F9" '
-        'style="font-size:9.5pt; font-weight:bold; border-bottom:1px solid #475569; padding:4px 5px;">'
+        'style="font-size:8.5pt; font-weight:bold; border-bottom:1px solid #475569; padding:2px 4px;">'
         '本週助理診數統計</td></tr>'
         f'{"".join(sum_rows)}'
         '</table>'
@@ -1196,7 +1203,7 @@ def generate_single_week_qt_html(
     week_docs = wdata["doc_order"]
     n_docs = len(week_docs)
     sat_has_eve = wdata["sat_has_eve"]
-    cell_height_px = 112 if sat_has_eve else 150
+    cell_height_px = 102 if sat_has_eve else 132
 
     date_pct = 6.5
     doc_pct = round((100.0 - date_pct) / (3 * n_docs), 2)
@@ -1211,7 +1218,7 @@ def generate_single_week_qt_html(
             extra_bits.append('<div style="font-size:8.5pt; font-weight:bold; color:#854D0E;">待確認</div>')
 
         date_td = (
-            f'<td rowspan="3" width="{date_pct}%" align="center" valign="middle" bgcolor="#F8FAFC" '
+            f'<td rowspan="4" width="{date_pct}%" align="center" valign="middle" bgcolor="#F8FAFC" '
             f'style="border:2px solid #0F172A; padding:2px;">'
             f'<div style="font-size:10.5pt; font-weight:bold;">{html.escape(day["short_date"])}</div>'
             f'<div style="font-size:9.5pt; color:#1E293B;">({html.escape(day["weekday_zh"])})</div>'
@@ -1219,16 +1226,17 @@ def generate_single_week_qt_html(
             f'</td>'
         )
 
-        # Row 0: Repeating doctor sub-headers (+ Saturday EVE summary spanning 3 rows when no Sat EVE)
+        # Row 0: Repeating doctor sub-headers (+ Saturday EVE summary spanning 4 rows when no Sat EVE)
         subhdr_tds: list[str] = [date_td]
         staff_tds: list[str] = []
         duty_tds: list[str] = []
+        counter_tds: list[str] = []
 
         for p_key in PERIODS:
             if is_sat and p_key == "EVE" and not sat_has_eve:
                 sum_tbl = _qt_summary_table_html(wdata["weekly_assistant_summary"], placement="sat_eve")
                 subhdr_tds.append(
-                    f'<td colspan="{n_docs}" rowspan="3" valign="top" bgcolor="#FFFFFF" '
+                    f'<td colspan="{n_docs}" rowspan="4" valign="top" bgcolor="#FFFFFF" '
                     f'style="border:2px solid #0F172A; padding:0;">{sum_tbl}</td>'
                 )
                 continue
@@ -1247,11 +1255,12 @@ def generate_single_week_qt_html(
                     f'border-bottom:1px solid #64748B; color:{pal["text"]}; '
                     f'font-size:9.5pt; font-weight:bold; padding:4px 1px;">{html.escape(doc_label)}</td>'
                 )
+                staff_cell_h = (cell_height_px + 60) if (is_sat and not sat_has_eve) else cell_height_px
                 staff_tds.append(
                     _qt_doctor_cell_html(
                         p_data["doctors"][code],
                         show_time_hints,
-                        cell_height_px,
+                        staff_cell_h,
                         left_thick=left_thick,
                         right_thick=right_thick,
                         state=state,
@@ -1259,18 +1268,25 @@ def generate_single_week_qt_html(
                     )
                 )
 
-            # 值日生保留空白手寫欄（供非跟診人員手寫，不填入跟診助理姓名）
+            # 值日生（上）與櫃檯（下）保留空白手寫欄（供組長／非跟診人員手寫，不填入跟診助理姓名）
+            pad_v = max(2, int(duty_pad_v_px))
             duty_tds.append(
-                f'<td colspan="{n_docs}" height="24" valign="middle" bgcolor="#FFFFFF" '
+                f'<td colspan="{n_docs}" height="20" valign="middle" bgcolor="#FFFFFF" '
                 f'style="border-left:2px solid #0F172A; border-right:2px solid #0F172A; '
-                f'border-top:1px solid #64748B; border-bottom:2px solid #0F172A; '
-                f'font-size:9.5pt; padding:{max(3, int(duty_pad_v_px))}px 6px;">'
-                f'<b>值日生：</b></td>'
+                f'border-top:1px solid #64748B; border-bottom:1px solid #CBD5E1; '
+                f'font-size:9.5pt; padding:{pad_v}px 6px;"><b>值日生：</b></td>'
+            )
+            counter_tds.append(
+                f'<td colspan="{n_docs}" height="20" valign="middle" bgcolor="#FFFFFF" '
+                f'style="border-left:2px solid #0F172A; border-right:2px solid #0F172A; '
+                f'border-top:1px solid #CBD5E1; border-bottom:2px solid #0F172A; '
+                f'font-size:9.5pt; padding:{pad_v}px 6px;"><b>櫃檯：</b></td>'
             )
 
         rows.append(f'<tr>{"".join(subhdr_tds)}</tr>')
         rows.append(f'<tr>{"".join(staff_tds)}</tr>')
         rows.append(f'<tr>{"".join(duty_tds)}</tr>')
+        rows.append(f'<tr>{"".join(counter_tds)}</tr>')
 
     bottom_html = (
         _qt_summary_table_html(wdata["weekly_assistant_summary"], placement="bottom")
@@ -1414,13 +1430,13 @@ def render_weeks_to_painter_device(
                 device.newPage()
 
             wdata = build_weekly_sheet_data(state, result, wk, adjacent_states=adjacent_states)
-            doc, doc_w, doc_h = _layout_week_doc(wdata, 0, 5)
+            doc, doc_w, doc_h = _layout_week_doc(wdata, 0, 3)
             target_h = doc_w * (float(target_rect.height()) / float(target_rect.width()))
 
             if doc_h < target_h * 0.93:
                 slack = target_h * 0.96 - doc_h
-                duty_pad = min(11, max(5, 5 + int((slack * 0.20) / 12.0)))
-                rem_slack = max(0.0, slack - 12.0 * (duty_pad - 5))
+                duty_pad = min(7, max(3, 3 + int((slack * 0.20) / 24.0)))
+                rem_slack = max(0.0, slack - 24.0 * (duty_pad - 3))
                 extra_pad = max(0, min(65, int(rem_slack / 6.0)))
                 doc2, doc2_w, doc2_h = _layout_week_doc(wdata, extra_pad, duty_pad)
                 if doc2_h > target_h and extra_pad > 0:

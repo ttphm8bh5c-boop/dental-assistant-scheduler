@@ -255,27 +255,28 @@ def _write_weekly_paper_sheet(
         ws.row_dimensions[hdr_row].height = 18
         cur_row += 1
 
-        # Mon..Sat 6 Day Rows (each day = 3 rows: sub-header, staff, 值日生)
-        staff_row_base_h = 38.0 if sat_has_eve else 48.0
+        # Mon..Sat 6 Day Rows (each day = 4 rows: sub-header, staff, 值日生, 櫃檯)
+        staff_row_base_h = 34.0 if sat_has_eve else 42.0
         for day in wdata["days"]:
             is_sat = day["weekday"] == 5
             r0 = cur_row      # Repeating doctor sub-headers
             r1 = cur_row + 1  # Staff names / special time / "/" / "待確認" / gaps
             r2 = cur_row + 2  # 值日生 ONLY
+            r3 = cur_row + 3  # 櫃檯 ONLY
 
-            # Date Column (merged across r0..r2)
+            # Date Column (merged across r0..r3)
             date_lines = [day["short_date"], f"({day['weekday_zh']})"]
             if day["is_holiday"]:
                 date_lines.append("國假")
             if day["is_unprovided"]:
                 date_lines.append("待確認")
-            ws.merge_cells(start_row=r0, start_column=1, end_row=r2, end_column=1)
+            ws.merge_cells(start_row=r0, start_column=1, end_row=r3, end_column=1)
             cd = ws.cell(row=r0, column=1, value="\n".join(date_lines))
             cd.font = PAPER_DATE_FONT
             cd.fill = WARN_FILL if day["is_unprovided"] else ZEBRA_FILL
             cd.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
             _set_range_border(
-                ws, r0, 1, r2, 1,
+                ws, r0, 1, r3, 1,
                 left=THICK_DARK, right=THICK_DARK, top=THICK_DARK, bottom=THICK_DARK,
             )
 
@@ -301,24 +302,24 @@ def _write_weekly_paper_sheet(
                     )
 
                     mid_c = c1 + (c2 - c1) // 2
-                    ws.merge_cells(start_row=r1, start_column=c1, end_row=r2, end_column=mid_c)
+                    ws.merge_cells(start_row=r1, start_column=c1, end_row=r3, end_column=mid_c)
                     lc = ws.cell(row=r1, column=c1, value="\n".join(left_lines))
                     lc.font = PAPER_SUM_FONT
                     lc.fill = WHITE_FILL
                     lc.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
 
-                    ws.merge_cells(start_row=r1, start_column=mid_c + 1, end_row=r2, end_column=c2)
+                    ws.merge_cells(start_row=r1, start_column=mid_c + 1, end_row=r3, end_column=c2)
                     rc = ws.cell(row=r1, column=mid_c + 1, value="\n".join(right_lines))
                     rc.font = PAPER_SUM_FONT
                     rc.fill = WHITE_FILL
                     rc.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
 
                     _set_range_border(
-                        ws, r1, c1, r2, mid_c,
+                        ws, r1, c1, r3, mid_c,
                         left=THICK_DARK, right=THIN_GRAY, top=THIN_GRAY, bottom=THICK_DARK,
                     )
                     _set_range_border(
-                        ws, r1, mid_c + 1, r2, c2,
+                        ws, r1, mid_c + 1, r3, c2,
                         left=THIN_GRAY, right=THICK_DARK, top=THIN_GRAY, bottom=THICK_DARK,
                     )
                     max_staff_lines = max(max_staff_lines, len(left_lines), len(right_lines))
@@ -397,7 +398,7 @@ def _write_weekly_paper_sheet(
                         bottom=THIN_GRAY,
                     )
 
-                # r2: 值日生空白手寫欄（專供非跟診人員手寫，不填入跟診助理姓名）
+                # r2: 值日生（上）、r3: 櫃檯（下），各佔整段全寬空白手寫欄（不填入跟診助理姓名）
                 ws.merge_cells(start_row=r2, start_column=c1, end_row=r2, end_column=c2)
                 cduty = ws.cell(row=r2, column=c1, value="值日生：")
                 cduty.font = PAPER_DUTY_FONT
@@ -405,13 +406,24 @@ def _write_weekly_paper_sheet(
                 cduty.alignment = Alignment(horizontal="left", vertical="center")
                 _set_range_border(
                     ws, r2, c1, r2, c2,
+                    left=THICK_DARK, right=THICK_DARK, top=THIN_GRAY, bottom=THIN_GRAY,
+                )
+
+                ws.merge_cells(start_row=r3, start_column=c1, end_row=r3, end_column=c2)
+                ccounter = ws.cell(row=r3, column=c1, value="櫃檯：")
+                ccounter.font = PAPER_DUTY_FONT
+                ccounter.fill = WHITE_FILL
+                ccounter.alignment = Alignment(horizontal="left", vertical="center")
+                _set_range_border(
+                    ws, r3, c1, r3, c2,
                     left=THICK_DARK, right=THICK_DARK, top=THIN_GRAY, bottom=THICK_DARK,
                 )
 
             ws.row_dimensions[r0].height = 15
             ws.row_dimensions[r1].height = max(staff_row_base_h, max_staff_lines * 11.8 + 4.0)
-            ws.row_dimensions[r2].height = 14.5
-            cur_row += 3
+            ws.row_dimensions[r2].height = 14.0
+            ws.row_dimensions[r3].height = 14.0
+            cur_row += 4
 
         # Special Case: Saturday HAS EVE clinic -> place 2-column Weekly Summary at BOTTOM OF SAME PAGE
         if sat_has_eve:

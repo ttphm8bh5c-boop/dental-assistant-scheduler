@@ -68,6 +68,20 @@ PAGE_PICKER = 1
 PAGE_ASSISTANT = 2
 
 WEEKDAY_HEADERS = ["日", "一", "二", "三", "四", "五", "六"]
+MIN_CYCLE_OFF_DAYS_TO_LOCK = 2
+
+
+def _assistant_cycle_lock_progress(
+    state: AppState, asst: Assistant, cycle_idx: int
+) -> tuple[int, int, list[str], int, int]:
+    """Return (done_wks, total_wks, miss_wks, cycle_off_days, lock_progress) for `cycle_idx`."""
+    c_idx = max(1, int(cycle_idx or 1))
+    cs, ce = cycle_date_range(c_idx)
+    cs_iso, ce_iso = cs.isoformat(), ce.isoformat()
+    cycle_off_days = sum(1 for d in set(asst.scheduled_off_dates) if cs_iso <= d <= ce_iso)
+    done_wks, total_wks, miss_wks = assistant_cycle_off_progress(state, asst, c_idx)
+    lock_progress = max(done_wks, cycle_off_days)
+    return done_wks, total_wks, miss_wks, cycle_off_days, lock_progress
 
 
 def _cycle_grid_sun_sat(cycle_idx: int) -> list[list[str]]:
@@ -1413,12 +1427,20 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
             "QPushButton:disabled { background:#CBD5E1; color:#64748B; }"
         )
 
+        if asst is not None:
+            done_wks, total_wks, _miss_wks, cycle_off_days, lock_progress = _assistant_cycle_lock_progress(
+                self.state, asst, c_idx
+            )
+        else:
+            done_wks, total_wks, cycle_off_days, lock_progress = (0, 4, 0, 0)
+
         if finalized:
             self.locked_banner.setText("🔒 本月班表已定案鎖死，無法修改排休或特休。")
             self.locked_banner.setVisible(True)
             self.btn_submit_lock.setEnabled(False)
             self.btn_submit_lock.setStyleSheet(default_submit_style)
             self.btn_submit_lock.setText("🔒 本月已定案鎖死")
+            self.btn_submit_lock.setToolTip("本月班表已定案鎖死，無法修改排休或特休。")
         elif locked and not self._dirty_unsaved:
             self.locked_banner.setText(
                 "🔒 本週期排休與特休已儲存送出並鎖定；若後悔想修改，直接按下方「🔓 再按一次解鎖後悔（重新修改）」即可立刻解鎖重填！"
@@ -1427,11 +1449,26 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
             self.btn_submit_lock.setEnabled(True)
             self.btn_submit_lock.setStyleSheet(unlock_amber_style)
             self.btn_submit_lock.setText("🔓 再按一次解鎖後悔（重新修改）")
+            self.btn_submit_lock.setToolTip(
+                f"目前鎖定中（已選排休 {cycle_off_days} 天｜涵蓋 {done_wks}/{total_wks} 週），點擊可解鎖重新修改。"
+            )
         else:
             self.locked_banner.setVisible(False)
-            self.btn_submit_lock.setEnabled(asst is not None)
+            can_submit = (asst is not None) and (
+                lock_progress >= MIN_CYCLE_OFF_DAYS_TO_LOCK or self._dirty_unsaved
+            )
+            self.btn_submit_lock.setEnabled(can_submit)
             self.btn_submit_lock.setStyleSheet(default_submit_style)
             self.btn_submit_lock.setText("💾 重試儲存並鎖定" if self._dirty_unsaved else "💾 儲存送出並鎖定")
+            if lock_progress < MIN_CYCLE_OFF_DAYS_TO_LOCK and not self._dirty_unsaved:
+                self.btn_submit_lock.setToolTip(
+                    f"至少須選滿 {MIN_CYCLE_OFF_DAYS_TO_LOCK} 天排休才可儲存送出並鎖定"
+                    f"（目前 {lock_progress}/{MIN_CYCLE_OFF_DAYS_TO_LOCK} 天）"
+                )
+            else:
+                self.btn_submit_lock.setToolTip(
+                    f"已選排休 {cycle_off_days} 天（涵蓋 {done_wks}/{total_wks} 週），點擊儲存送出並鎖定"
+                )
 
         self._update_mode_buttons_ui()
         self._render_assistant_calendar(locked=effective_locked)
@@ -1561,16 +1598,29 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
                 self.overwork_warning_label.setVisible(False)
             return
 
-        done_wks, total_wks, _miss_wks = assistant_cycle_off_progress(self.state, asst, c_idx)
+        done_wks, total_wks, _miss_wks, cycle_off_days, lock_progress = _assistant_cycle_lock_progress(
+            self.state, asst, c_idx
+        )
         ann_cnt = self._count_cycle_annual_leave(asst.name, c_idx)
         if locked:
-            self.summary_progress_lbl.setText(f"🔒 已鎖定 · 排休 {done_wks}/{total_wks} 天 · 特休 {ann_cnt} 天")
+            self.summary_progress_lbl.setText(
+                f"🔒 已鎖定 · 已選排休 {cycle_off_days} 天（涵蓋 {done_wks}/{total_wks} 週）· 特休 {ann_cnt} 天"
+            )
             self.summary_progress_lbl.setStyleSheet("font-size:9.5pt; font-weight:800; color:#C2410C; border:none;")
         elif done_wks >= total_wks:
-            self.summary_progress_lbl.setText(f"✔ 已選滿排休 {done_wks}/{total_wks} · 特休 {ann_cnt} 天")
+            self.summary_progress_lbl.setText(
+                f"✔ 已選滿排休 {cycle_off_days} 天（涵蓋 {done_wks}/{total_wks} 週）· 特休 {ann_cnt} 天"
+            )
+            self.summary_progress_lbl.setStyleSheet("font-size:9.5pt; font-weight:800; color:#047857; border:none;")
+        elif lock_progress >= MIN_CYCLE_OFF_DAYS_TO_LOCK:
+            self.summary_progress_lbl.setText(
+                f"✔ 已選排休 {cycle_off_days} 天（可鎖定｜涵蓋 {done_wks}/{total_wks} 週）· 特休 {ann_cnt} 天"
+            )
             self.summary_progress_lbl.setStyleSheet("font-size:9.5pt; font-weight:800; color:#047857; border:none;")
         else:
-            self.summary_progress_lbl.setText(f"目前排休 {done_wks}/{total_wks} 天 · 特休 {ann_cnt} 天")
+            self.summary_progress_lbl.setText(
+                f"目前排休 {cycle_off_days}/{MIN_CYCLE_OFF_DAYS_TO_LOCK} 天（涵蓋 {done_wks}/{total_wks} 週）· 特休 {ann_cnt} 天"
+            )
             self.summary_progress_lbl.setStyleSheet(f"font-size:9.5pt; font-weight:800; color:{COLORS['purple']}; border:none;")
 
         cyc_weeks = weeks_in_cycle(c_idx)
@@ -1663,12 +1713,19 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
             self.reminder_banner.setVisible(True)
             return
         c_idx = max(1, int(self._active_cycle or 1))
-        done_wks, _total_wks, miss_wks = assistant_cycle_off_progress(self.state, asst, c_idx)
+        done_wks, _total_wks, miss_wks, _cycle_off_days, lock_progress = _assistant_cycle_lock_progress(
+            self.state, asst, c_idx
+        )
         if miss_wks:
             wks_txt = "、".join(format_week_label(w, include_cycle=False) for w in miss_wks)
-            self.reminder_banner.setText(
-                f"⚠️ 提醒：目前排休 {done_wks}/4 天，尚有 {len(miss_wks)} 週排休未選：{wks_txt}"
-            )
+            if lock_progress >= MIN_CYCLE_OFF_DAYS_TO_LOCK:
+                self.reminder_banner.setText(
+                    f"⚠️ 提醒：目前排休 {done_wks}/4 週（已達 2 天鎖定門檻，可直接送出鎖定；尚有 {len(miss_wks)} 週未選：{wks_txt}）"
+                )
+            else:
+                self.reminder_banner.setText(
+                    f"⚠️ 提醒：目前排休 {lock_progress}/2 天（選滿 2 天即可鎖定；尚缺：{wks_txt}）"
+                )
             self.reminder_banner.setVisible(True)
         else:
             self.reminder_banner.setVisible(False)
@@ -1826,11 +1883,14 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
             set_assistant_annual_leave(asst, date_str, True)
 
             if had_off:
-                done_wks, _total_wks, miss_wks = assistant_cycle_off_progress(self.state, asst, self._active_cycle)
+                done_wks, total_wks, miss_wks, cycle_off_days, _lock_progress = _assistant_cycle_lock_progress(
+                    self.state, asst, self._active_cycle
+                )
                 wks_txt = "、".join(format_week_label(w, include_cycle=False) for w in miss_wks)
                 self._override_reminder = (
                     f"⚠️ 特休優先：{date_str} 已改為「特休」（原排休已取消）。"
-                    f"目前排休 {done_wks}/4 天，尚有 {len(miss_wks)} 週排休未選（{wks_txt}）。"
+                    f"目前已選排休 {cycle_off_days} 天（涵蓋 {done_wks}/{total_wks} 週）"
+                    + (f"，尚有 {len(miss_wks)} 週未選（{wks_txt}）。" if miss_wks else "。")
                 )
             else:
                 self._override_reminder = ""
@@ -1850,12 +1910,14 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
             return False
 
         if date_str in asst.annual_leave_dates:
-            done_wks, _total_wks, miss_wks = assistant_cycle_off_progress(self.state, asst, self._active_cycle)
+            done_wks, total_wks, miss_wks, cycle_off_days, _lock_progress = _assistant_cycle_lock_progress(
+                self.state, asst, self._active_cycle
+            )
             wks_txt = "、".join(format_week_label(w, include_cycle=False) for w in miss_wks)
             self._override_reminder = (
                 f"⚠️ 特休優先：{date_str} 已設為「特休」（維持紅格，不覆蓋為排休）。"
                 + (
-                    f"目前排休 {done_wks}/4 天，尚有 {len(miss_wks)} 週排休未選（{wks_txt}）。"
+                    f"目前已選排休 {cycle_off_days} 天（涵蓋 {done_wks}/{total_wks} 週），尚有 {len(miss_wks)} 週未選（{wks_txt}）。"
                     if miss_wks
                     else "（若要取消特休，請先點上方「特休日」再點一次該日）"
                 )
@@ -1926,19 +1988,18 @@ class GuidedPortalWindow(QtWidgets.QMainWindow):
             return True
 
         if not is_assistant_cycle_locked(self.state, asst.name, c_idx):
-            done_wks, total_wks, miss_wks = assistant_cycle_off_progress(self.state, asst, c_idx)
-            if done_wks < total_wks and confirm_partial and self.show_popups:
-                miss_txt = "、".join(format_week_label(w, include_cycle=False) for w in miss_wks)
-                ans = QtWidgets.QMessageBox.question(
-                    self,
-                    "尚未選滿四週排休",
-                    f"{asst.name} 目前僅選了 {done_wks}/{total_wks} 週排休（尚缺：{miss_txt}）。\n"
-                    "確定要直接儲存送出並鎖定嗎？",
-                    QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.Cancel,
-                    QtWidgets.QMessageBox.StandardButton.Cancel,
-                )
-                if ans != QtWidgets.QMessageBox.StandardButton.Yes:
-                    return False
+            _done_wks, _total_wks, _miss_wks, _cycle_off_days, lock_progress = _assistant_cycle_lock_progress(
+                self.state, asst, c_idx
+            )
+            if lock_progress < MIN_CYCLE_OFF_DAYS_TO_LOCK:
+                if self.show_popups:
+                    QtWidgets.QMessageBox.warning(
+                        self,
+                        "尚未選滿兩天排休",
+                        f"{asst.name} 目前僅選了 {lock_progress}/{MIN_CYCLE_OFF_DAYS_TO_LOCK} 天排休，"
+                        f"至少須選滿 {MIN_CYCLE_OFF_DAYS_TO_LOCK} 天排休才可儲存送出並鎖定。",
+                    )
+                return False
 
             set_assistant_cycle_locked(self.state, asst.name, c_idx, True)
 

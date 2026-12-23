@@ -63,6 +63,21 @@ from .theme import (
 
 WEEKDAY_HEADERS = ["日", "一", "二", "三", "四", "五", "六"]
 PERIOD_ROW_LABELS = {"AM": "早班", "PM": "午班", "EVE": "晚班"}
+MIN_CYCLE_OFF_DAYS_TO_LOCK = 2
+
+
+def _assistant_cycle_lock_progress(
+    state: AppState, asst: object, cycle_idx: int
+) -> tuple[int, int, list[str], int, int]:
+    """Return (done_wks, total_wks, miss_wks, cycle_off_days, lock_progress) for `cycle_idx`."""
+    c_idx = max(1, int(cycle_idx or 1))
+    cs, ce = cycle_date_range(c_idx)
+    cs_iso, ce_iso = cs.isoformat(), ce.isoformat()
+    sched_dates = getattr(asst, "scheduled_off_dates", ()) or ()
+    cycle_off_days = sum(1 for d in set(sched_dates) if cs_iso <= d <= ce_iso)
+    done_wks, total_wks, miss_wks = assistant_cycle_off_progress(state, asst, c_idx)  # type: ignore[arg-type]
+    lock_progress = max(done_wks, cycle_off_days)
+    return done_wks, total_wks, miss_wks, cycle_off_days, lock_progress
 
 
 def _month_grid_sun_sat(year: int, month: int) -> list[list[str]]:
@@ -661,14 +676,14 @@ class CalendarTab(QtWidgets.QWidget):
         page = QtWidgets.QWidget()
         p_lay = QtWidgets.QVBoxLayout(page)
         p_lay.setContentsMargins(0, 0, 0, 0)
-        p_lay.setSpacing(6)
+        p_lay.setSpacing(4)
 
         # Compact 2-row Top Control Bar (keeps minimumSizeHint well below 1440 at 120% zoom)
         ctrl_card = QtWidgets.QFrame()
         ctrl_card.setObjectName("Card")
         c_outer = QtWidgets.QVBoxLayout(ctrl_card)
-        c_outer.setContentsMargins(8, 6, 8, 6)
-        c_outer.setSpacing(5)
+        c_outer.setContentsMargins(8, 4, 8, 4)
+        c_outer.setSpacing(3)
 
         # Row 1: Assistant selector + 4-week Cycle switcher + Purple 排休日 + Red 特休日 + Clear + Batch select
         r1 = QtWidgets.QHBoxLayout()
@@ -743,10 +758,54 @@ class CalendarTab(QtWidgets.QWidget):
         self.batch_count_lbl.setStyleSheet(f"color:{COLORS['primary']}; font-weight:700;")
         r1.addWidget(self.batch_count_lbl)
 
+        r1.addSpacing(8)
+
+        self.btn_lock_week = QtWidgets.QPushButton("🔒 鎖定本週期排休（0/4）")
+        self.btn_lock_week.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_lock_week.setToolTip("至少須先選滿本週期 2 天排休，方可鎖定該助理本週期排休")
+        self.btn_lock_week.clicked.connect(self._toggle_selected_week_lock)
+        self.btn_lock_week.setVisible(False)
+        r1.addWidget(self.btn_lock_week)
+
+        self.lock_switch = ToggleSwitch(
+            initial=False,
+            on_text="本週期已鎖 🔒",
+            off_text="本週期未鎖 🔓",
+            on_color=COLORS["danger"],
+        )
+        self.lock_switch.toggled.connect(self._on_lock_switch_toggled)
+        r1.addWidget(self.lock_switch)
+
+        self.cycle_lock_progress_lbl = QtWidgets.QLabel("")
+        self.cycle_lock_progress_lbl.setStyleSheet("font-size:8.2pt; font-weight:700; color:#475569;")
+        r1.addWidget(self.cycle_lock_progress_lbl)
+
+        self.btn_jump_schedule = QtWidgets.QPushButton("前往該週班表")
+        self.btn_jump_schedule.setObjectName("PrimaryBtn")
+        self.btn_jump_schedule.clicked.connect(self._emit_jump_schedule)
+        self.btn_jump_schedule.setVisible(False)
+        r1.addWidget(self.btn_jump_schedule)
+
+        self.btn_jump_print = QtWidgets.QPushButton("前往列印預覽")
+        self.btn_jump_print.clicked.connect(self._emit_jump_print)
+        self.btn_jump_print.setVisible(False)
+        r1.addWidget(self.btn_jump_print)
+
+        self.btn_load_demo_leave = QtWidgets.QPushButton("載入示範排假（Aria/Mia）")
+        self.btn_load_demo_leave.clicked.connect(self._on_load_demo_leave)
+        self.btn_load_demo_leave.setVisible(False)
+        r1.addWidget(self.btn_load_demo_leave)
+
+        self.btn_clear_demo_leave = QtWidgets.QPushButton("清除示範資料")
+        self.btn_clear_demo_leave.setStyleSheet(f"color:{COLORS['danger']};")
+        self.btn_clear_demo_leave.clicked.connect(self._on_clear_demo_leave)
+        self.btn_clear_demo_leave.setVisible(False)
+        r1.addWidget(self.btn_clear_demo_leave)
         r1.addStretch(1)
+
         c_outer.addLayout(r1)
 
-        # Assistant Cycle Lock Status Strip (Unlocked/Black on top, Locked/Gray below)
+        # Assistant Cycle Lock Status Strip (single fixed-order row; color changes in place)
         chip_stack = QtWidgets.QVBoxLayout()
         chip_stack.setContentsMargins(0, 0, 0, 0)
         chip_stack.setSpacing(3)
@@ -755,8 +814,8 @@ class CalendarTab(QtWidgets.QWidget):
         unlocked_row = QtWidgets.QHBoxLayout(self._unlocked_chip_row_widget)
         unlocked_row.setContentsMargins(0, 0, 0, 0)
         unlocked_row.setSpacing(6)
-        unlocked_lbl = QtWidgets.QLabel("⏳ 未鎖定（黑字）：")
-        unlocked_lbl.setStyleSheet("font-size:8.2pt; font-weight:700; color:#0F172A;")
+        unlocked_lbl = QtWidgets.QLabel("助理（黑未鎖／灰已鎖）：")
+        unlocked_lbl.setStyleSheet("font-size:8.2pt; font-weight:700; color:#334155;")
         unlocked_row.addWidget(unlocked_lbl, 0, QtCore.Qt.AlignmentFlag.AlignTop)
         self.assistant_chip_host = QtWidgets.QWidget()
         self.assistant_unlocked_chip_lay = _FlowLayout(self.assistant_chip_host, margin=0, h_spacing=4, v_spacing=3)
@@ -774,59 +833,10 @@ class CalendarTab(QtWidgets.QWidget):
         self.assistant_locked_chip_host = QtWidgets.QWidget()
         self.assistant_locked_chip_lay = _FlowLayout(self.assistant_locked_chip_host, margin=0, h_spacing=4, v_spacing=3)
         locked_row.addWidget(self.assistant_locked_chip_host, 1)
+        self._locked_chip_row_widget.setVisible(False)
         chip_stack.addWidget(self._locked_chip_row_widget)
 
         c_outer.addLayout(chip_stack)
-
-        # Row 2: 4-Week Cycle Lock (Leader) + Jump Schedule / Print Preview + Demo Leave actions
-        r2 = QtWidgets.QHBoxLayout()
-        r2.setSpacing(6)
-
-        self.btn_lock_week = QtWidgets.QPushButton("🔒 鎖定本週期排休（0/4）")
-        self.btn_lock_week.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.btn_lock_week.setToolTip("須先選滿本週期（四週）4 個排休，方可鎖定該助理本週期排休")
-        self.btn_lock_week.clicked.connect(self._toggle_selected_week_lock)
-        self.btn_lock_week.setVisible(False)
-        r2.addWidget(self.btn_lock_week)
-
-        self.lock_switch = ToggleSwitch(
-            initial=False,
-            on_text="本週期已鎖 🔒",
-            off_text="本週期未鎖 🔓",
-            on_color=COLORS["danger"],
-        )
-        self.lock_switch.toggled.connect(self._on_lock_switch_toggled)
-        r2.addWidget(self.lock_switch)
-
-        self.cycle_lock_progress_lbl = QtWidgets.QLabel("")
-        self.cycle_lock_progress_lbl.setStyleSheet("font-size:8.2pt; font-weight:700; color:#475569;")
-        r2.addWidget(self.cycle_lock_progress_lbl)
-
-        self.btn_jump_schedule = QtWidgets.QPushButton("前往該週班表")
-        self.btn_jump_schedule.setObjectName("PrimaryBtn")
-        self.btn_jump_schedule.clicked.connect(self._emit_jump_schedule)
-        self.btn_jump_schedule.setVisible(False)
-        r2.addWidget(self.btn_jump_schedule)
-
-        self.btn_jump_print = QtWidgets.QPushButton("前往列印預覽")
-        self.btn_jump_print.clicked.connect(self._emit_jump_print)
-        self.btn_jump_print.setVisible(False)
-        r2.addWidget(self.btn_jump_print)
-
-        r2.addStretch(1)
-
-        self.btn_load_demo_leave = QtWidgets.QPushButton("載入示範排假（Aria/Mia）")
-        self.btn_load_demo_leave.clicked.connect(self._on_load_demo_leave)
-        self.btn_load_demo_leave.setVisible(False)
-        r2.addWidget(self.btn_load_demo_leave)
-
-        self.btn_clear_demo_leave = QtWidgets.QPushButton("清除示範資料")
-        self.btn_clear_demo_leave.setStyleSheet(f"color:{COLORS['danger']};")
-        self.btn_clear_demo_leave.clicked.connect(self._on_clear_demo_leave)
-        self.btn_clear_demo_leave.setVisible(False)
-        r2.addWidget(self.btn_clear_demo_leave)
-
-        c_outer.addLayout(r2)
         p_lay.addWidget(ctrl_card)
 
         # Roster Filter Bar (全部 / 未完成 / 已送出)
@@ -862,7 +872,7 @@ class CalendarTab(QtWidgets.QWidget):
         )
         self.team_leave_overview_table.setMinimumWidth(0)
         self.team_leave_overview_table.setMinimumHeight(76)
-        self.team_leave_overview_table.setMaximumHeight(124)
+        self.team_leave_overview_table.setMaximumHeight(88)
         self.team_leave_overview_table.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding,
             QtWidgets.QSizePolicy.Policy.Fixed,
@@ -1191,7 +1201,7 @@ class CalendarTab(QtWidgets.QWidget):
         for col, wd in enumerate(WEEKDAY_HEADERS):
             lbl = QtWidgets.QLabel(wd)
             lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-            lbl.setFixedHeight(24)
+            lbl.setFixedHeight(22)
             is_sun = col == 0
             is_sat = col == 6
             bg = "#E2E8F0" if is_sun else ("#FEE2E2" if is_sat else "#EEF2F6")
@@ -1206,13 +1216,13 @@ class CalendarTab(QtWidgets.QWidget):
                 d_obj = dt.date.fromisoformat(date_str)
 
                 cell = _ClickableFrame()
-                cell.setMinimumHeight(82)
-                cell.setMinimumWidth(86)
+                cell.setMinimumHeight(48)
+                cell.setMinimumWidth(56)
                 cell.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
 
                 clay = QtWidgets.QVBoxLayout(cell)
-                clay.setContentsMargins(4, 3, 4, 3)
-                clay.setSpacing(2)
+                clay.setContentsMargins(4, 2, 4, 2)
+                clay.setSpacing(1)
 
                 top_r = QtWidgets.QHBoxLayout()
                 top_r.setContentsMargins(0, 0, 0, 0)
@@ -1735,7 +1745,7 @@ class CalendarTab(QtWidgets.QWidget):
         self._refresh_team_leave_overview()
 
     def _refresh_assistant_status_chips(self) -> None:
-        """Render assistant cycle-lock pills: unlocked BLACK (#0F172A) on top, locked GRAY (#94A3B8) below."""
+        """Render assistant cycle-lock pills in a single fixed-order row (black unlocked, gray locked)."""
         if not hasattr(self, "assistant_unlocked_chip_lay") or not hasattr(self, "assistant_locked_chip_lay"):
             return
         state = self.get_state()
@@ -1744,13 +1754,13 @@ class CalendarTab(QtWidgets.QWidget):
         clear_layout(self.assistant_locked_chip_lay)
         self._assistant_status_chips.clear()
 
-        unlocked_cnt = 0
-        locked_cnt = 0
         for a in state.active_assistants():
             if getattr(a, "is_trainee", False):
                 continue
             locked_a = is_assistant_cycle_locked(state, a.name, c_idx)
-            done_wks, total_wks, _miss = assistant_cycle_off_progress(state, a, c_idx)
+            done_wks, total_wks, _miss, cycle_off_days, lock_progress = _assistant_cycle_lock_progress(
+                state, a, c_idx
+            )
             is_cur = a.name == self._selected_assistant_name
 
             btn = QtWidgets.QPushButton(f"{a.name} 🔒" if locked_a else f"{a.name} {done_wks}/{total_wks}")
@@ -1764,21 +1774,29 @@ class CalendarTab(QtWidgets.QWidget):
                 f"QPushButton {{ color:{fg}; background:{bg}; border:{bdr}; "
                 "font-size:8pt; font-weight:700; padding:1px 7px; border-radius:10px; }"
             )
-            btn.setToolTip(
-                f"{a.name}（第 {c_idx} 週期）："
-                + ("已完成 4 週排休並鎖定（灰字）" if locked_a else f"已選 {done_wks}/{total_wks} 週排休，尚未鎖定（黑字）")
-            )
-            btn.clicked.connect(lambda _chk=False, nm=a.name: self.select_assistant(nm))
             if locked_a:
-                self.assistant_locked_chip_lay.addWidget(btn)
-                locked_cnt += 1
+                chip_tip = (
+                    f"{a.name}（第 {c_idx} 週期）：已鎖定（已選 {cycle_off_days} 天排休｜"
+                    f"涵蓋 {done_wks}/{total_wks} 週，灰字）"
+                )
+            elif lock_progress >= MIN_CYCLE_OFF_DAYS_TO_LOCK:
+                chip_tip = (
+                    f"{a.name}（第 {c_idx} 週期）：已選 {cycle_off_days} 天排休"
+                    f"（涵蓋 {done_wks}/{total_wks} 週，達 2 天門檻可鎖定，黑字）"
+                )
             else:
-                self.assistant_unlocked_chip_lay.addWidget(btn)
-                unlocked_cnt += 1
+                remain = max(0, MIN_CYCLE_OFF_DAYS_TO_LOCK - lock_progress)
+                chip_tip = (
+                    f"{a.name}（第 {c_idx} 週期）：已選 {cycle_off_days} 天排休"
+                    f"（涵蓋 {done_wks}/{total_wks} 週，尚差 {remain} 天可鎖定，黑字）"
+                )
+            btn.setToolTip(chip_tip)
+            btn.clicked.connect(lambda _chk=False, nm=a.name: self.select_assistant(nm))
+            self.assistant_unlocked_chip_lay.addWidget(btn)
             self._assistant_status_chips[a.name] = btn
 
-        self._unlocked_chip_row_widget.setVisible(unlocked_cnt > 0)
-        self._locked_chip_row_widget.setVisible(locked_cnt > 0)
+        self._unlocked_chip_row_widget.setVisible(bool(self._assistant_status_chips))
+        self._locked_chip_row_widget.setVisible(False)
 
     def _set_roster_filter(self, mode: str) -> None:
         self._roster_filter = mode if mode in ("all", "incomplete", "submitted") else "all"
@@ -1863,8 +1881,8 @@ class CalendarTab(QtWidgets.QWidget):
             tbl.blockSignals(True)
             tbl.setRowCount(len(visible_assistants))
             hdr_h = tbl.horizontalHeader().height() or 26
-            shown_rows = min(4, max(1, len(visible_assistants)))
-            tbl.setFixedHeight(min(124, max(76, hdr_h + 23 * shown_rows + 6)))
+            shown_rows = min(3, max(1, len(visible_assistants)))
+            tbl.setFixedHeight(min(88, max(76, hdr_h + 23 * shown_rows + 4)))
             selected_row = -1
             for row, a in enumerate(visible_assistants):
                 locked_a, done_wks, total_wks, miss_wks = meta_by_name[a.name]
@@ -2056,7 +2074,7 @@ class CalendarTab(QtWidgets.QWidget):
             )
             self.leave_mode_banner.setStyleSheet(
                 "background:#FEE2E2; color:#991B1B; border:2px solid #DC2626; "
-                "font-size:9pt; font-weight:700; padding:5px 10px; border-radius:4px;"
+                "font-size:8.8pt; font-weight:700; padding:2px 8px; border-radius:4px;"
             )
         else:
             self.btn_scheduled_off.setText("✓ 排休日")
@@ -2076,7 +2094,7 @@ class CalendarTab(QtWidgets.QWidget):
             )
             self.leave_mode_banner.setStyleSheet(
                 "background:#F3E8FF; color:#5B21B6; border:1px solid #D8B4FE; "
-                "font-size:8.8pt; font-weight:700; padding:5px 10px; border-radius:4px;"
+                "font-size:8.6pt; font-weight:700; padding:2px 8px; border-radius:4px;"
             )
 
     def _update_leave_reminder_banner(self) -> None:
@@ -2536,13 +2554,19 @@ class CalendarTab(QtWidgets.QWidget):
         asst = state.assistants.get(self._selected_assistant_name)
         asst_locked = bool(asst is not None and is_assistant_cycle_locked(state, asst.name, c_idx))
         if asst is not None:
-            done_wks, total_wks, miss_wks = assistant_cycle_off_progress(state, asst, c_idx)
+            done_wks, total_wks, miss_wks, cycle_off_days, lock_progress = _assistant_cycle_lock_progress(
+                state, asst, c_idx
+            )
         else:
-            done_wks, total_wks, miss_wks = (0, 4, [])
+            done_wks, total_wks, miss_wks, cycle_off_days, lock_progress = (0, 4, [], 0, 0)
 
         reg_assts = [a for a in state.active_assistants() if not getattr(a, "is_trainee", False)]
         team_locked = sum(1 for a in reg_assts if is_assistant_cycle_locked(state, a.name, c_idx))
-        can_lock = (not state.finalized) and (asst is not None) and (asst_locked or done_wks >= total_wks)
+        can_lock = (
+            (not state.finalized)
+            and (asst is not None)
+            and (asst_locked or lock_progress >= MIN_CYCLE_OFF_DAYS_TO_LOCK)
+        )
 
         self.lock_switch.blockSignals(True)
         self.lock_switch.setChecked(asst_locked)
@@ -2550,21 +2574,38 @@ class CalendarTab(QtWidgets.QWidget):
         self.lock_switch.blockSignals(False)
 
         self.btn_lock_week.setEnabled(can_lock)
+        a_name = asst.name if asst else ""
         if asst_locked:
-            self.btn_lock_week.setText(f"🔓 解鎖本週期排休（{asst.name if asst else ''}已鎖）")
+            lock_tip = (
+                f"已鎖定｜已選 {cycle_off_days} 天排休｜涵蓋 {done_wks}/{total_wks} 週"
+                f"（點擊解鎖 {a_name} 於第 {c_idx} 週期的排休設定）"
+            )
+            self.btn_lock_week.setText(f"🔓 解鎖本週期排休（{a_name}已鎖）")
             self.btn_lock_week.setStyleSheet(
                 f"QPushButton {{ background:{COLORS['locked_bg']}; color:#C2410C; "
                 f"border:1px solid {COLORS['locked_border']}; font-weight:700; padding:4px 10px; border-radius:4px; }}"
             )
-            self.btn_lock_week.setToolTip(f"點擊解鎖 {asst.name if asst else ''} 於第 {c_idx} 週期（四週）的排休設定")
         else:
             self.btn_lock_week.setText(f"🔒 鎖定本週期排休（{done_wks}/{total_wks}）")
             self.btn_lock_week.setStyleSheet("")
             if done_wks >= total_wks:
-                self.btn_lock_week.setToolTip(f"已選滿 {total_wks} 個排休，點擊鎖定 {asst.name if asst else ''} 本週期排休")
+                lock_tip = (
+                    f"已選滿 {cycle_off_days} 天排休（涵蓋 {done_wks}/{total_wks} 週），"
+                    f"點擊鎖定 {a_name} 本週期排休"
+                )
+            elif lock_progress >= MIN_CYCLE_OFF_DAYS_TO_LOCK:
+                lock_tip = (
+                    f"已選 {cycle_off_days} 天排休（達 2 天鎖定門檻，可鎖定｜涵蓋 {done_wks}/{total_wks} 週），"
+                    f"點擊鎖定 {a_name} 本週期排休"
+                )
             else:
                 miss_txt = "、".join(format_week_label(w, include_cycle=False) for w in miss_wks)
-                self.btn_lock_week.setToolTip(f"須先選滿本週期 {total_wks} 個排休才可鎖定（尚缺：{miss_txt}）")
+                lock_tip = (
+                    f"至少須選滿 2 天排休才可鎖定（目前 {lock_progress}/2 天｜涵蓋 {done_wks}/{total_wks} 週"
+                    f"；尚缺週次：{miss_txt}）"
+                )
+        self.btn_lock_week.setToolTip(lock_tip)
+        self.lock_switch.setToolTip(lock_tip)
 
         if reg_assts and team_locked == len(reg_assts):
             self.cycle_lock_progress_lbl.setText(f"✔ 全員已鎖 {team_locked}/{len(reg_assts)}")
@@ -2581,15 +2622,18 @@ class CalendarTab(QtWidgets.QWidget):
             self._sync_week_lock_controls()
             return
         if locked and not is_assistant_cycle_locked(state, asst.name, c_idx):
-            done_wks, total_wks, miss_wks = assistant_cycle_off_progress(state, asst, c_idx)
-            if done_wks < total_wks:
+            _done_wks, _total_wks, miss_wks, _cycle_off_days, lock_progress = _assistant_cycle_lock_progress(
+                state, asst, c_idx
+            )
+            if lock_progress < MIN_CYCLE_OFF_DAYS_TO_LOCK:
                 miss_txt = "、".join(format_week_label(w, include_cycle=False) for w in miss_wks)
                 self._last_leave_action_message = (
-                    f"{asst.name} 於第 {c_idx} 週期僅選了 {done_wks}/{total_wks} 個排休，須選滿 4 個排休才可鎖定（尚缺：{miss_txt}）。"
+                    f"{asst.name} 於第 {c_idx} 週期目前僅選了 {lock_progress} 天排休，"
+                    f"至少須選滿 2 天排休才可鎖定（尚缺週次：{miss_txt}）。"
                 )
                 self._sync_week_lock_controls()
                 if popups_enabled(self):
-                    QtWidgets.QMessageBox.warning(self, "尚未選滿四個排休", self._last_leave_action_message)
+                    QtWidgets.QMessageBox.warning(self, "尚未選滿兩天排休", self._last_leave_action_message)
                 return
 
         set_assistant_cycle_locked(state, asst.name, c_idx, bool(locked))
@@ -2706,7 +2750,7 @@ class CalendarTab(QtWidgets.QWidget):
                 badge_lbl.setText("⚠ 排休+特休")
                 badge_lbl.setStyleSheet(
                     "font-size:7.5pt; font-weight:700; color:#FFFFFF; background:#B91C1C; "
-                    "border-radius:3px; padding:2px 4px; border:none;"
+                    "border-radius:3px; padding:1px 4px; border:none;"
                 )
                 badge_lbl.setVisible(True)
             elif has_ann:
@@ -2714,8 +2758,8 @@ class CalendarTab(QtWidgets.QWidget):
                 d_fg = st_ann["fg"]
                 badge_lbl.setText("特休")
                 badge_lbl.setStyleSheet(
-                    f"font-size:8pt; font-weight:700; color:{st_ann['solid_fg']}; background:{st_ann['solid_bg']}; "
-                    "border-radius:3px; padding:2px 6px; border:none;"
+                    f"font-size:7.8pt; font-weight:700; color:{st_ann['solid_fg']}; background:{st_ann['solid_bg']}; "
+                    "border-radius:3px; padding:1px 5px; border:none;"
                 )
                 badge_lbl.setVisible(True)
             elif has_off:
@@ -2723,8 +2767,8 @@ class CalendarTab(QtWidgets.QWidget):
                 d_fg = st_off["fg"]
                 badge_lbl.setText("排休 🔒" if wk_locked else "排休")
                 badge_lbl.setStyleSheet(
-                    f"font-size:8pt; font-weight:700; color:{st_off['solid_fg']}; background:{st_off['solid_bg']}; "
-                    "border-radius:3px; padding:2px 6px; border:none;"
+                    f"font-size:7.8pt; font-weight:700; color:{st_off['solid_fg']}; background:{st_off['solid_bg']}; "
+                    "border-radius:3px; padding:1px 5px; border:none;"
                 )
                 badge_lbl.setVisible(True)
             else:

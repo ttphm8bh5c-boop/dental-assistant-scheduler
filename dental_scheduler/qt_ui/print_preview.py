@@ -128,6 +128,101 @@ def export_weeks_pdf(
     )
 
 
+class _FlowLayout(QtWidgets.QLayout):
+    """Responsive wrapping flow layout so toolbar controls wrap cleanly on narrower/HiDPI screens."""
+
+    def __init__(
+        self,
+        parent: Optional[QtWidgets.QWidget] = None,
+        margin: int = 0,
+        h_spacing: int = 6,
+        v_spacing: int = 4,
+    ):
+        super().__init__(parent)
+        self._items: list[QtWidgets.QLayoutItem] = []
+        self._h_space = h_spacing
+        self._v_space = v_spacing
+        self.setContentsMargins(margin, margin, margin, margin)
+
+    def addItem(self, item: QtWidgets.QLayoutItem) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> Optional[QtWidgets.QLayoutItem]:
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int) -> Optional[QtWidgets.QLayoutItem]:
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self) -> QtCore.Qt.Orientation:
+        return QtCore.Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QtCore.QRect(0, 0, width, 0), test_only=True)
+
+    def setGeometry(self, rect: QtCore.QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QtCore.QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QtCore.QSize:
+        size = QtCore.QSize(0, 0)
+        for item in self._items:
+            w = item.widget()
+            if w is not None and w.isHidden():
+                continue
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        size += QtCore.QSize(m.left() + m.right(), m.top() + m.bottom())
+        return size
+
+    def _do_layout(self, rect: QtCore.QRect, test_only: bool) -> int:
+        m = self.contentsMargins()
+        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x = eff.x()
+        y = eff.y()
+        line_height = 0
+        row: list[tuple[QtWidgets.QLayoutItem, int, QtCore.QSize]] = []
+
+        def _flush_row(row_y: int, row_h: int) -> None:
+            if test_only or not row:
+                return
+            for r_item, r_x, r_sz in row:
+                offset_y = max(0, (row_h - r_sz.height()) // 2)
+                r_item.setGeometry(QtCore.QRect(QtCore.QPoint(r_x, row_y + offset_y), r_sz))
+
+        for item in self._items:
+            w = item.widget()
+            if w is not None and w.isHidden():
+                continue
+            sz = item.sizeHint()
+            next_x = x + sz.width() + self._h_space
+            if next_x - self._h_space > eff.right() and line_height > 0:
+                _flush_row(y, line_height)
+                row.clear()
+                x = eff.x()
+                y += line_height + self._v_space
+                next_x = x + sz.width() + self._h_space
+                line_height = 0
+            row.append((item, x, sz))
+            x = next_x
+            line_height = max(line_height, sz.height())
+
+        _flush_row(y, line_height)
+        return y + line_height - rect.y() + m.bottom()
+
+
 class PrintPreviewDialog(QtWidgets.QDialog):
     """Native Qt 6 A4 Weekly Roster Print Preview matching the clinic's paper layout."""
 
@@ -170,70 +265,169 @@ class PrintPreviewDialog(QtWidgets.QDialog):
         self.setWindowTitle(
             f"預覽列印 — 第 {self._cycle_index} 週期 ({cs_d.month}/{cs_d.day}–{ce_d.month}/{ce_d.day} 四週變形班表) (A4 直式){badge_suffix}"
         )
-        self.resize(1120, 820)
+        self.setWindowFlags(
+            self.windowFlags()
+            | QtCore.Qt.WindowType.WindowMinMaxButtonsHint
+            | QtCore.Qt.WindowType.WindowCloseButtonHint
+        )
+        self.setMinimumSize(0, 0)
+        self._initial_frame_clamped = False
 
         self.printer = QtPrintSupport.QPrinter(QtPrintSupport.QPrinter.PrinterMode.HighResolution)
         _configure_a4_printer(self.printer)
 
         self._build_ui()
+        self._apply_initial_geometry(parent)
 
         if initial_week_key:
             self.focus_week(initial_week_key)
+
+    def _apply_initial_geometry(self, parent: Optional[QtWidgets.QWidget]) -> None:
+        host_win = parent.window() if parent is not None else None
+        screen: Optional[QtGui.QScreen] = None
+        if host_win is not None:
+            screen = host_win.screen()
+            if screen is None:
+                screen = QtGui.QGuiApplication.screenAt(host_win.frameGeometry().center())
+        if screen is None:
+            screen = QtGui.QGuiApplication.primaryScreen()
+
+        if screen is None:
+            self.resize(1120, 760)
+            QtCore.QTimer.singleShot(0, self, self.preview.fitToWidth)
+            return
+
+        avail = screen.availableGeometry()
+        max_w = max(560, avail.width() - 16)
+        max_h = max(420, avail.height() - 40)
+        fallback_w = min(1440, max_w, max(min(980, max_w), int(avail.width() * 0.90)))
+        fallback_h = min(900, max_h, max(min(640, max_h), int(avail.height() * 0.88)))
+
+        is_app_window = host_win is not None and (
+            isinstance(host_win, QtWidgets.QMainWindow)
+            or (host_win.width() >= 500 and host_win.height() >= 400)
+        )
+        if is_app_window:
+            assert host_win is not None
+            if host_win.isMaximized():
+                norm_sz = host_win.normalGeometry().size()
+                if norm_sz.isValid() and norm_sz.width() >= 500 and norm_sz.height() >= 400:
+                    nw = min(max_w, max(min(640, max_w), norm_sz.width()))
+                    nh = min(max_h, max(min(480, max_h), norm_sz.height()))
+                else:
+                    nw, nh = fallback_w, fallback_h
+                self.resize(nw, nh)
+                nx = avail.x() + max(0, (avail.width() - nw) // 2)
+                ny = avail.y() + max(0, (avail.height() - nh) // 2)
+                self.move(nx, ny)
+                self.setWindowState(self.windowState() | QtCore.Qt.WindowState.WindowMaximized)
+            else:
+                target_w = min(max_w, max(min(640, max_w), host_win.width()))
+                target_h = min(max_h, max(min(480, max_h), host_win.height()))
+                self.resize(target_w, target_h)
+                if host_win.isVisible():
+                    center = host_win.frameGeometry().center()
+                    tx = center.x() - target_w // 2
+                    ty = center.y() - target_h // 2
+                    tx = max(avail.x(), min(tx, avail.x() + avail.width() - target_w))
+                    ty = max(avail.y(), min(ty, avail.y() + avail.height() - target_h))
+                else:
+                    tx = avail.x() + max(0, (avail.width() - target_w) // 2)
+                    ty = avail.y() + max(0, (avail.height() - target_h) // 2)
+                self.move(tx, ty)
+        else:
+            self.resize(fallback_w, fallback_h)
+            fx = avail.x() + max(0, (avail.width() - fallback_w) // 2)
+            fy = avail.y() + max(0, (avail.height() - fallback_h) // 2)
+            self.move(fx, fy)
+
+        QtCore.QTimer.singleShot(0, self, self.preview.fitToWidth)
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
+        if not self._initial_frame_clamped:
+            self._initial_frame_clamped = True
+            QtCore.QTimer.singleShot(0, self, self._clamp_frame_to_screen)
+
+    def _clamp_frame_to_screen(self) -> None:
+        if self.isMaximized() or not self.isVisible():
+            return
+        screen = (
+            self.screen()
+            or QtGui.QGuiApplication.screenAt(self.frameGeometry().center())
+            or QtGui.QGuiApplication.primaryScreen()
+        )
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        fg = self.frameGeometry()
+        dx = 0
+        dy = 0
+        if fg.right() > avail.right():
+            dx = avail.right() - fg.right()
+        if fg.left() + dx < avail.left():
+            dx = avail.left() - fg.left()
+        if fg.bottom() > avail.bottom():
+            dy = avail.bottom() - fg.bottom()
+        if fg.top() + dy < avail.top():
+            dy = avail.top() - fg.top()
+        if dx or dy:
+            self.move(self.x() + dx, self.y() + dy)
 
     def _build_ui(self) -> None:
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
 
-        # Toolbar row 1: Week switcher + special start-time toggle
+        # Toolbar row 1: Week switcher + special start-time toggle (responsive wrapping)
         bar = QtWidgets.QFrame()
         bar.setObjectName("Card")
-        self._week_bar_layout = QtWidgets.QHBoxLayout(bar)
-        self._week_bar_layout.setContentsMargins(10, 6, 10, 6)
-        self._week_bar_layout.setSpacing(6)
+        bar_sp = QtWidgets.QSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Preferred,
+        )
+        bar_sp.setHeightForWidth(True)
+        bar.setSizePolicy(bar_sp)
+        self._week_bar_layout = _FlowLayout(bar, margin=8, h_spacing=6, v_spacing=4)
 
         self.cycle_badge_lbl = QtWidgets.QLabel(
             f"🔄 第 {self._cycle_index} 週期 ({self._cycle_start.month}/{self._cycle_start.day}–{self._cycle_end.month}/{self._cycle_end.day}｜四週變形)"
         )
+        self.cycle_badge_lbl.setParent(bar)
         self.cycle_badge_lbl.setStyleSheet(
             "background:#EDE9FE; color:#5B21B6; font-weight:700; padding:3px 7px; border-radius:4px;"
         )
-        self._week_bar_layout.addWidget(self.cycle_badge_lbl)
 
-        self.prev_btn = QtWidgets.QPushButton("◀ 上一週")
+        self.prev_btn = QtWidgets.QPushButton("◀ 上一週", bar)
         self.prev_btn.clicked.connect(lambda: self._step_week(-1))
-        self._week_bar_layout.addWidget(self.prev_btn)
 
-        self._week_btns_container = QtWidgets.QWidget()
-        self._week_btns_layout = QtWidgets.QHBoxLayout(self._week_btns_container)
-        self._week_btns_layout.setContentsMargins(0, 0, 0, 0)
-        self._week_btns_layout.setSpacing(4)
-        self._week_bar_layout.addWidget(self._week_btns_container)
-
-        self.next_btn = QtWidgets.QPushButton("下一週 ▶")
+        self.next_btn = QtWidgets.QPushButton("下一週 ▶", bar)
         self.next_btn.clicked.connect(lambda: self._step_week(1))
-        self._week_bar_layout.addWidget(self.next_btn)
 
-        self.all_btn = QtWidgets.QPushButton(f"本週期全部 {len(self._week_keys)} 週（{len(self._week_keys)} 頁）")
+        self.all_btn = QtWidgets.QPushButton(
+            f"本週期全部 {len(self._week_keys)} 週（{len(self._week_keys)} 頁）",
+            bar,
+        )
         self.all_btn.clicked.connect(lambda: self._select_week(None))
-        self._week_bar_layout.addWidget(self.all_btn)
 
-        self._week_bar_layout.addStretch()
-
-        self.time_hints_cb = QtWidgets.QCheckBox("顯示特殊起始時間 (如 16:30)")
+        self.time_hints_cb = QtWidgets.QCheckBox("顯示特殊起始時間 (如 16:30)", bar)
         self.time_hints_cb.setChecked(True)
         self.time_hints_cb.stateChanged.connect(self._refresh_preview)
-        self._week_bar_layout.addWidget(self.time_hints_cb)
 
+        self._bar_frame = bar
         lay.addWidget(bar)
         self._rebuild_week_buttons()
 
-        # Toolbar row 2: Zoom + Print + PDF (1-week & multi-week) + HTML
+        # Toolbar row 2: Zoom + Print + PDF (1-week & multi-week) + HTML (responsive wrapping)
         bar2 = QtWidgets.QFrame()
         bar2.setObjectName("SubCard")
-        b2 = QtWidgets.QHBoxLayout(bar2)
-        b2.setContentsMargins(10, 5, 10, 5)
-        b2.setSpacing(6)
+        bar2_sp = QtWidgets.QSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Preferred,
+        )
+        bar2_sp.setHeightForWidth(True)
+        bar2.setSizePolicy(bar2_sp)
+        b2 = _FlowLayout(bar2, margin=8, h_spacing=6, v_spacing=4)
 
         b2.addWidget(QtWidgets.QLabel("檢視縮放："))
         fit_w = QtWidgets.QPushButton("符合寬度")
@@ -257,7 +451,6 @@ class PrintPreviewDialog(QtWidgets.QDialog):
                 f"background:{bg_c}; color:{fg_c}; font-weight:700; padding:2px 6px; border-radius:4px;"
             )
             b2.addWidget(self.status_badge_lbl)
-        b2.addStretch()
 
         html_btn = QtWidgets.QPushButton("另存列印檔 (.html)")
         html_btn.clicked.connect(self._save_html)
@@ -296,18 +489,34 @@ class PrintPreviewDialog(QtWidgets.QDialog):
         self.preview.fitToWidth()
 
     def _rebuild_week_buttons(self) -> None:
-        while self._week_btns_layout.count():
-            item = self._week_btns_layout.takeAt(0)
+        static_widgets = {
+            self.cycle_badge_lbl,
+            self.prev_btn,
+            self.next_btn,
+            self.all_btn,
+            self.time_hints_cb,
+        }
+        while self._week_bar_layout.count():
+            item = self._week_bar_layout.takeAt(0)
             w = item.widget()
-            if w is not None:
+            if w is not None and w not in static_widgets:
+                w.setParent(None)
                 w.deleteLater()
+
         self._week_btns = {None: self.all_btn}
+        self._week_bar_layout.addWidget(self.cycle_badge_lbl)
+        self._week_bar_layout.addWidget(self.prev_btn)
         for wk in self._week_keys:
             lbl = self._week_labels.get(wk, format_week_label(wk, include_cycle=True))
-            btn = QtWidgets.QPushButton(lbl)
+            btn = QtWidgets.QPushButton(lbl, self._bar_frame)
             btn.clicked.connect(lambda _c=False, k=wk: self._select_week(k))
-            self._week_btns_layout.addWidget(btn)
+            self._week_bar_layout.addWidget(btn)
             self._week_btns[wk] = btn
+        self._week_bar_layout.addWidget(self.next_btn)
+        self._week_bar_layout.addWidget(self.all_btn)
+        self._week_bar_layout.addWidget(self.time_hints_cb)
+        self._week_bar_layout.invalidate()
+        self._bar_frame.updateGeometry()
 
     @property
     def selected_week_key(self) -> Optional[str]:

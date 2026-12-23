@@ -606,21 +606,24 @@ class TestCoreSchedulerAcceptance(unittest.TestCase):
             for sheet_name in ("週班表", "週與四週期摘要", "缺口與協調清單", "逐診明細"):
                 self.assertIn(sheet_name, wb.sheetnames)
 
-            # Sheet 1: 週班表 -> clinic paper weekly layout (Mon-Sat rows, Dr.K..Dr.P, 值日生, zero 櫃台)
+            # Sheet 1: 週班表 -> clinic paper weekly layout (Mon-Sat rows, Dr.K..Dr.P, blank 值日生： & 櫃檯：, zero 櫃台)
             ws_week = wb["週班表"]
-            week_texts = "\n".join(
+            week_vals = [
                 str(cell.value)
                 for row in ws_week.iter_rows()
                 for cell in row
                 if cell.value is not None
-            )
+            ]
+            week_texts = "\n".join(week_vals)
             self.assertIn("週日固定休", week_texts)
             self.assertIn("Dr.I", week_texts)
-            self.assertIn("值日生", week_texts)
+            self.assertIn("值日生：", week_vals)
+            self.assertIn("櫃檯：", week_vals)
+            self.assertFalse(any(v.startswith("值日生：") and len(v) > len("值日生：") for v in week_vals))
+            self.assertFalse(any(v.startswith("櫃檯：") and len(v) > len("櫃檯：") for v in week_vals))
             self.assertNotIn("待確認", week_texts)
             self.assertNotIn("Dr.L", week_texts)
             self.assertNotIn("櫃台", week_texts)
-            self.assertNotIn("櫃檯", week_texts)
 
             # Sheet 2: 週與四週期摘要 -> includes weekly & 4-week cycle rows for all assistants
             ws_stats = wb["週與四週期摘要"]
@@ -1093,9 +1096,10 @@ class TestQt6NativeAppAndPrintPreview(unittest.TestCase):
                 html_str = generate_printable_html(win.state, win.result, week_indices=[2])
                 self.assertIn("Dr.K", html_str)
                 self.assertIn("Dr.I", html_str)
-                self.assertIn("值日生", html_str)
+                self.assertIn("值日生：", html_str)
+                self.assertIn('<span class="role-lbl">值日生：</span></td>', html_str)
+                self.assertIn('<span class="role-lbl">櫃檯：</span></td>', html_str)
                 self.assertNotIn("櫃台", html_str)
-                self.assertNotIn("櫃檯", html_str)
 
                 adj_states = win._adjacent_month_states()
                 dlg = PrintPreviewDialog(win, win.state, win.result, adjacent_states=adj_states)
@@ -3383,10 +3387,11 @@ class TestWeekly12SpecAcceptance(unittest.TestCase):
             html2 = generate_printable_html(st, res, week_keys=["2027-01-03", "2027-01-10"])
             for expected in ("Dr.K", "Dr.C", "Dr.N", "Dr.I", "Dr.I 林依靜", "Dr.P", "值日生", "實排", "試排試算（未經正式驗證）", "#DCFCE7", "#FCE7F3", "#FFEDD5", "#F3E8FF", "#E0F2FE"):
                 self.assertIn(expected, html2)
+            self.assertIn('<span class="role-lbl">值日生：</span></td>', html2)
+            self.assertIn('<span class="role-lbl">櫃檯：</span></td>', html2)
             self.assertNotIn("櫃台", html2)
-            self.assertNotIn("櫃檯", html2)
 
-            # Excel export matches layout, A4 portrait, page breaks, visible full name, zero counter
+            # Excel export matches layout, A4 portrait, page breaks, visible full name, blank 值日生/櫃檯 write-in
             xlsx2 = Path(tmpdir) / "two_weeks.xlsx"
             export_schedule_to_excel(st, res, xlsx2, week_keys=["2027-01-03", "2027-01-10"])
             wb = load_workbook(xlsx2)
@@ -3394,12 +3399,15 @@ class TestWeekly12SpecAcceptance(unittest.TestCase):
             self.assertEqual(int(ws1.page_setup.paperSize), int(ws1.PAPERSIZE_A4))
             self.assertEqual(ws1.page_setup.orientation, ws1.ORIENTATION_PORTRAIT)
             self.assertGreaterEqual(len(ws1.row_breaks.brk), 1)
-            all_ws1 = "\n".join(str(c.value) for r in ws1.iter_rows() for c in r if c.value is not None)
-            self.assertIn("值日生", all_ws1)
+            ws1_vals = [str(c.value) for r in ws1.iter_rows() for c in r if c.value is not None]
+            all_ws1 = "\n".join(ws1_vals)
+            self.assertIn("值日生：", ws1_vals)
+            self.assertIn("櫃檯：", ws1_vals)
+            self.assertFalse(any(v.startswith("值日生：") and len(v) > len("值日生：") for v in ws1_vals))
+            self.assertFalse(any(v.startswith("櫃檯：") and len(v) > len("櫃檯：") for v in ws1_vals))
             self.assertIn("Dr.I 林依靜", all_ws1)
             self.assertIn("試排試算（未經正式驗證）", all_ws1)
             self.assertNotIn("櫃台", all_ws1)
-            self.assertNotIn("櫃檯", all_ws1)
             wb.close()
 
             # 2) Saturday EVE MUST be rejected; Saturday AM+PM week keeps summary in sat_eve slot on 1 A4 page
@@ -3491,17 +3499,24 @@ class TestWeekly12SpecAcceptance(unittest.TestCase):
                 self.assertNotIn("櫃檯", c_txt)
                 c_dlg.close()
 
-                # Exports contain zero counter text
+                # Exports contain zero automated counter text; weekly sheet only has blank write-in 櫃檯：
                 html = generate_printable_html(win.state, res, week_keys=["2027-01-03"])
                 self.assertNotIn("櫃台", html)
-                self.assertNotIn("櫃檯", html)
+                self.assertIn('<span class="role-lbl">值日生：</span></td>', html)
+                self.assertIn('<span class="role-lbl">櫃檯：</span></td>', html)
                 xlsx = Path(tmpdir) / "no_counter.xlsx"
                 export_schedule_to_excel(win.state, res, xlsx)
                 wb = load_workbook(xlsx)
                 for sname in wb.sheetnames:
-                    stxt = "\n".join(str(c.value) for r in wb[sname].iter_rows() for c in r if c.value is not None)
+                    svals = [str(c.value) for r in wb[sname].iter_rows() for c in r if c.value is not None]
+                    stxt = "\n".join(svals)
                     self.assertNotIn("櫃台", stxt)
-                    self.assertNotIn("櫃檯", stxt)
+                    if sname == "週班表":
+                        self.assertIn("值日生：", svals)
+                        self.assertIn("櫃檯：", svals)
+                        self.assertFalse(any(v.startswith("櫃檯：") and len(v) > len("櫃檯：") for v in svals))
+                    else:
+                        self.assertNotIn("櫃檯", stxt)
                 wb.close()
             finally:
                 win.close()
@@ -8580,7 +8595,9 @@ class TestGuidedPortalFork(unittest.TestCase):
                 app.processEvents()
 
                 self.assertTrue(bool(cal._assistant_status_chips["Aria"].property("cycle_locked")))
-                self.assertLess(cal._unlocked_chip_row_widget.y(), cal._locked_chip_row_widget.y())
+                self.assertTrue(cal._unlocked_chip_row_widget.isVisible())
+                self.assertFalse(cal._locked_chip_row_widget.isVisible())
+                self.assertIn("color:#94A3B8", cal._assistant_status_chips["Aria"].styleSheet())
                 tbl = cal.team_leave_overview_table
                 aria_row = next(
                     (r for r in range(tbl.rowCount()) if tbl.item(r, 0) and tbl.item(r, 0).text() == "Aria"),
@@ -9147,6 +9164,7 @@ class TestGuidedPortalFork(unittest.TestCase):
 
                 with mock.patch("dental_scheduler.qt_ui.guided_portal.save_state", side_effect=OSError("disk full")):
                     self.assertFalse(p3.click_date("2027-01-04"))
+                    self.assertFalse(p3.click_date("2027-01-11"))
                     self.assertTrue(p3._dirty_unsaved)
                     ok_fail = p3.submit_and_lock(confirm_partial=True)
                 self.assertFalse(ok_fail)
@@ -9249,8 +9267,10 @@ class TestGuidedPortalFork(unittest.TestCase):
                 app.processEvents()
 
                 self.assertTrue(cal._unlocked_chip_row_widget.isVisible())
-                self.assertTrue(cal._locked_chip_row_widget.isVisible())
-                self.assertLess(cal._unlocked_chip_row_widget.y(), cal._locked_chip_row_widget.y())
+                self.assertFalse(cal._locked_chip_row_widget.isVisible())
+                self.assertIn("color:#94A3B8", cal._assistant_status_chips["Aria"].styleSheet())
+                self.assertIn("color:#94A3B8", cal._assistant_status_chips["Emily"].styleSheet())
+                self.assertIn("color:#0F172A", cal._assistant_status_chips["Mia"].styleSheet())
 
                 tbl = cal.team_leave_overview_table
                 unlocked_rows = [r for r in range(tbl.rowCount()) if "未鎖定" in tbl.item(r, 1).text()]
@@ -9381,6 +9401,7 @@ class TestGuidedPortalFork(unittest.TestCase):
                 self.assertTrue(portal.verify_and_open_assistant("Aria", "0000"))
                 app.processEvents()
                 self.assertTrue(portal.click_date("2027-02-01"))
+                self.assertTrue(portal.click_date("2027-02-08"))
                 self.assertTrue(portal.submit_and_lock(confirm_partial=True))
 
                 feb_saved = load_state(str(root / "state_2027_02.json"))
@@ -9460,6 +9481,7 @@ class TestGuidedPortalFork(unittest.TestCase):
                 portal.picker_cycle_cb.setCurrentIndex(idx2)
                 portal.open_assistant("Aria")
                 self.assertTrue(portal.click_date("2027-01-25"))
+                self.assertTrue(portal.click_date("2027-02-01"))
                 self.assertTrue(portal.submit_and_lock(confirm_partial=True))
 
                 # Open Leader directly while portal is on Cycle 1 -> starts on Jan 2027,
@@ -10524,6 +10546,7 @@ class TestV13ManualGridEditing(unittest.TestCase):
                 app.processEvents()
                 portal.set_click_mode("scheduled_off")
                 self.assertTrue(portal.click_date("2027-01-04"))
+                self.assertTrue(portal.click_date("2027-01-11"))
                 self.assertTrue(portal.submit_and_lock(confirm_partial=True))
                 app.processEvents()
 
@@ -12009,6 +12032,433 @@ class TestV13ManualGridEditing(unittest.TestCase):
                 finally:
                     dlg2.close()
                     dlg2.deleteLater()
+            finally:
+                win.close()
+                win.deleteLater()
+
+
+class TestSwarmFeatureRegressions(unittest.TestCase):
+    """Focused regressions for responsive print preview, 2-day leave lock, blank duty/counter row, and Settings toolbar."""
+
+    def test_print_preview_dynamic_sizing_and_toolbar_wrap(self):
+        import sys
+        from PySide6 import QtCore, QtGui, QtWidgets
+        from dental_scheduler.qt_ui.print_preview import PrintPreviewDialog, _FlowLayout
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+        st = create_demo_state()
+        res = solve_schedule(st, time_limit_sec=6.0, solve_mode="trial")
+
+        parent = QtWidgets.QMainWindow()
+        screen = parent.screen() or QtGui.QGuiApplication.primaryScreen()
+        avail = screen.availableGeometry()
+        target_w = min(avail.width() - 80, 1080)
+        target_h = min(avail.height() - 60, 640)
+        parent.resize(target_w, target_h)
+        parent.show()
+        app.processEvents()
+        try:
+            dlg = PrintPreviewDialog(parent, st, res, allow_stale=True)
+            dlg.show()
+            app.processEvents()
+            try:
+                self.assertIsInstance(dlg._week_bar_layout, _FlowLayout)
+                self.assertLess(dlg.minimumSizeHint().width(), 600)
+                self.assertLessEqual(dlg.width(), avail.width())
+                self.assertLessEqual(dlg.height(), avail.height())
+                self.assertEqual(dlg.width(), parent.width())
+                self.assertEqual(dlg.height(), parent.height())
+                self.assertIn(None, dlg._week_btns)
+                self.assertIs(dlg._week_btns[None], dlg.all_btn)
+                self.assertTrue(hasattr(dlg, "status_badge_lbl"))
+
+                # Rebuild preserves static widgets and week button mapping
+                orig_all = dlg.all_btn
+                orig_badge = dlg.status_badge_lbl
+                orig_keys = list(dlg._week_keys)
+                dlg._rebuild_week_buttons()
+                app.processEvents()
+                self.assertIs(dlg.all_btn, orig_all)
+                self.assertIs(dlg._week_btns[None], orig_all)
+                self.assertIs(dlg.status_badge_lbl, orig_badge)
+                for wk in orig_keys:
+                    self.assertIn(wk, dlg._week_btns)
+            finally:
+                dlg.close()
+                dlg.deleteLater()
+
+            # Maximized parent -> PrintPreviewDialog inherits maximized state
+            parent.showMaximized()
+            app.processEvents()
+            dlg_max = PrintPreviewDialog(parent, st, res, allow_stale=True)
+            try:
+                self.assertTrue(bool(dlg_max.windowState() & QtCore.Qt.WindowState.WindowMaximized))
+                self.assertLess(dlg_max.minimumSizeHint().width(), 600)
+            finally:
+                dlg_max.close()
+                dlg_max.deleteLater()
+        finally:
+            parent.close()
+            parent.deleteLater()
+
+        # parent=None fallback fits inside availableGeometry
+        dlg_none = PrintPreviewDialog(None, st, res, allow_stale=True)
+        try:
+            self.assertLess(dlg_none.minimumSizeHint().width(), 600)
+            self.assertLessEqual(dlg_none.width(), avail.width())
+            self.assertLessEqual(dlg_none.height(), avail.height())
+            self.assertGreaterEqual(dlg_none.width(), 560)
+            self.assertGreaterEqual(dlg_none.height(), 420)
+        finally:
+            dlg_none.close()
+            dlg_none.deleteLater()
+
+        # Parent near bottom edge: decorated frameGeometry stays clamped inside availableGeometry
+        from PySide6 import QtTest
+        edge_parent = QtWidgets.QMainWindow()
+        try:
+            pw = min(avail.width() - 80, 1152)
+            ph = min(avail.height() - 60, 661)
+            edge_parent.resize(pw, ph)
+            edge_parent.move(avail.x() + 100, avail.y() + max(0, avail.height() - ph - 10))
+            edge_parent.show()
+            QtTest.QTest.qWait(50)
+            dlg_edge = PrintPreviewDialog(edge_parent, st, res, allow_stale=True)
+            dlg_edge.show()
+            QtTest.QTest.qWait(100)
+            try:
+                dlg_avail = (dlg_edge.screen() or screen).availableGeometry()
+                fg = dlg_edge.frameGeometry()
+                self.assertGreaterEqual(fg.top(), dlg_avail.top(), fg)
+                self.assertLessEqual(fg.bottom(), dlg_avail.bottom(), fg)
+                self.assertGreaterEqual(fg.left(), dlg_avail.left(), fg)
+                self.assertLessEqual(fg.right(), dlg_avail.right(), fg)
+            finally:
+                dlg_edge.close()
+                dlg_edge.deleteLater()
+        finally:
+            edge_parent.close()
+            edge_parent.deleteLater()
+
+    def test_assistant_leave_two_day_lock_threshold(self):
+        import sys
+        from unittest import mock
+        from PySide6 import QtCore, QtTest, QtWidgets
+        from dental_scheduler.models import is_assistant_cycle_locked
+        from dental_scheduler.qt_ui.guided_portal import GuidedPortalWindow
+        from dental_scheduler.qt_ui.main_window import MainWindow
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            st = create_demo_state()
+            save_state(st, root / "state.json")
+
+            win = MainWindow(state_dir=root, auto_solve_on_empty=False, show_error_popup=False)
+            try:
+                cal = win.calendar_tab
+                win.tabs.setCurrentWidget(cal)
+                cal.set_calendar_mode("assistant")
+                cal.select_assistant("Aria")
+                win.show()
+                app.processEvents()
+
+                # 0 days: disabled + visible lock_switch tooltip reflects 2-day rule
+                self.assertTrue(cal.lock_switch.isVisible())
+                self.assertFalse(cal.lock_switch.isEnabled())
+                self.assertFalse(cal.btn_lock_week.isEnabled())
+                self.assertIn("0/2 天", cal.btn_lock_week.toolTip())
+                self.assertIn("0/2 天", cal.lock_switch.toolTip())
+
+                # 1 day: still disabled
+                cal._on_leave_cell_clicked("2026-12-28")
+                app.processEvents()
+                self.assertFalse(cal.lock_switch.isEnabled())
+                self.assertFalse(cal.btn_lock_week.isEnabled())
+                self.assertIn("1/2 天", cal.btn_lock_week.toolTip())
+                self.assertIn("1/2 天", cal.lock_switch.toolTip())
+
+                # 2 days across 2 weeks: enabled and locks cleanly via visible lock_switch
+                cal._on_leave_cell_clicked("2027-01-05")
+                app.processEvents()
+                self.assertTrue(cal.lock_switch.isEnabled())
+                self.assertTrue(cal.btn_lock_week.isEnabled())
+                self.assertIn("2 天", cal.lock_switch.toolTip())
+                self.assertIn("2/4 週", cal.lock_switch.toolTip())
+                QtTest.QTest.mouseClick(cal.lock_switch, QtCore.Qt.MouseButton.LeftButton)
+                app.processEvents()
+                self.assertTrue(is_assistant_cycle_locked(win.state, "Aria", 1))
+                aria_tip = cal._assistant_status_chips["Aria"].toolTip()
+                self.assertIn("2 天排休", aria_tip)
+                self.assertIn("2/4 週", aria_tip)
+                self.assertNotIn("已完成 4 週排休", aria_tip)
+
+                # 2 days in the SAME week (Mia): enabled and locks cleanly; chip reports 2 days & 1/4 week
+                cal.select_assistant("Mia")
+                cal._on_leave_cell_clicked("2027-01-04")
+                cal._on_leave_cell_clicked("2027-01-06")
+                app.processEvents()
+                self.assertTrue(cal.lock_switch.isEnabled())
+                self.assertTrue(cal.btn_lock_week.isEnabled())
+                self.assertIn("2 天", cal.lock_switch.toolTip())
+                self.assertIn("1/4 週", cal.lock_switch.toolTip())
+                QtTest.QTest.mouseClick(cal.lock_switch, QtCore.Qt.MouseButton.LeftButton)
+                app.processEvents()
+                self.assertTrue(is_assistant_cycle_locked(win.state, "Mia", 1))
+                mia_tip = cal._assistant_status_chips["Mia"].toolTip()
+                self.assertIn("2 天排休", mia_tip)
+                self.assertIn("1/4 週", mia_tip)
+                self.assertNotIn("已完成 4 週排休", mia_tip)
+            finally:
+                win.close()
+                win.deleteLater()
+
+        # GuidedPortalWindow: strictly blocks 0 & 1 day (button disabled + returns False), locks at 2 days without confirmation
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            st = create_demo_state()
+            save_state(st, root / "state.json")
+            portal = GuidedPortalWindow(state_dir=root, show_popups=True)
+            try:
+                portal.open_assistant("Aria")
+                app.processEvents()
+                # 0 days: strictly blocked
+                self.assertFalse(portal.btn_submit_lock.isEnabled())
+                with mock.patch("dental_scheduler.qt_ui.guided_portal.QtWidgets.QMessageBox.warning") as mock_w0:
+                    self.assertFalse(portal.submit_and_lock(confirm_partial=True))
+                    self.assertEqual(mock_w0.call_count, 1)
+                    self.assertIn("尚未選滿兩天排休", mock_w0.call_args.args[1])
+                self.assertFalse(portal.submit_and_lock(confirm_partial=False))
+                self.assertFalse(is_assistant_cycle_locked(portal.state, "Aria", 1))
+
+                # 1 day: still strictly blocked even with show_popups=False or confirm_partial=False
+                portal.click_date("2026-12-28")
+                app.processEvents()
+                self.assertFalse(portal.btn_submit_lock.isEnabled())
+                with mock.patch("dental_scheduler.qt_ui.guided_portal.QtWidgets.QMessageBox.warning") as mock_w1:
+                    self.assertFalse(portal.submit_and_lock(confirm_partial=True))
+                    self.assertEqual(mock_w1.call_count, 1)
+                self.assertFalse(portal.submit_and_lock(confirm_partial=False))
+                portal.show_popups = False
+                self.assertFalse(portal.submit_and_lock(confirm_partial=True))
+                portal.show_popups = True
+                self.assertFalse(is_assistant_cycle_locked(portal.state, "Aria", 1))
+
+                # Add 2nd day in another week -> button enabled, locks directly with zero partial-warning popup
+                portal.click_date("2027-01-05")
+                app.processEvents()
+                self.assertTrue(portal.btn_submit_lock.isEnabled())
+                self.assertIn("2 天", portal.summary_progress_lbl.text())
+                self.assertIn("2/4 週", portal.summary_progress_lbl.text())
+                with mock.patch("dental_scheduler.qt_ui.guided_portal.QtWidgets.QMessageBox.question") as mock_q2, \
+                     mock.patch("dental_scheduler.qt_ui.guided_portal.QtWidgets.QMessageBox.information") as mock_i2:
+                    self.assertTrue(portal.submit_and_lock(confirm_partial=True))
+                    mock_q2.assert_not_called()
+                    mock_i2.assert_called_once()
+                self.assertTrue(is_assistant_cycle_locked(portal.state, "Aria", 1))
+
+                # Mia: 2 days in the same week -> summary clearly says 2 天 & 1/4 週 (both unlocked & locked)
+                portal.open_assistant("Mia")
+                portal.click_date("2027-01-04")
+                with mock.patch("dental_scheduler.qt_ui.guided_portal.QtWidgets.QMessageBox.warning") as mock_w3:
+                    portal.click_date("2027-01-06")
+                    mock_w3.assert_called_once()
+                app.processEvents()
+                self.assertTrue(portal.btn_submit_lock.isEnabled())
+                self.assertIn("2 天", portal.summary_progress_lbl.text())
+                self.assertIn("1/4 週", portal.summary_progress_lbl.text())
+                with mock.patch("dental_scheduler.qt_ui.guided_portal.QtWidgets.QMessageBox.question") as mock_q3, \
+                     mock.patch("dental_scheduler.qt_ui.guided_portal.QtWidgets.QMessageBox.information") as mock_i3:
+                    self.assertTrue(portal.submit_and_lock(confirm_partial=True))
+                    mock_q3.assert_not_called()
+                    mock_i3.assert_called_once()
+                self.assertTrue(is_assistant_cycle_locked(portal.state, "Mia", 1))
+
+                # Re-open Mia while locked -> locked summary preserves 2 天 & 1/4 週
+                portal.open_assistant("Mia")
+                app.processEvents()
+                self.assertIn("2 天", portal.summary_progress_lbl.text())
+                self.assertIn("1/4 週", portal.summary_progress_lbl.text())
+
+                # Verify annual-leave override message also distinguishes days vs weeks
+                portal.open_assistant("Aria")
+                portal.unlock_self()
+                portal.set_click_mode("annual_leave")
+                portal.click_date("2027-01-05")
+                app.processEvents()
+                self.assertIn("1 天", portal._override_reminder)
+                self.assertIn("1/4 週", portal._override_reminder)
+            finally:
+                portal.close()
+                portal.deleteLater()
+
+    def test_weekly_roster_blank_duty_and_counter_write_in(self):
+        import re
+        from PySide6 import QtCore, QtPdf
+        from dental_scheduler.print_sheet import (
+            build_weekly_sheet_data,
+            export_weeks_pdf,
+            generate_printable_html,
+            generate_single_week_qt_html,
+        )
+
+        st = create_demo_state()
+        res = solve_schedule(st, time_limit_sec=6.0, solve_mode="trial")
+        # Even if legacy role_locks are present, duty & counter stay blank write-in
+        st.role_locks["2027-01-04_AM_duty"] = ["Aria"]
+        st.role_locks["2027-01-04_AM_counter"] = ["Mia"]
+
+        # HTML (stacked: 值日生 row on top, 櫃檯 row directly below)
+        html = generate_printable_html(st, res, week_keys=["2027-01-03"])
+        self.assertIn("role-row-duty", html)
+        self.assertIn("role-row-counter", html)
+        self.assertNotIn("role-split", html)
+        self.assertNotIn("櫃台", html)
+        duty_html_cnt = html.count('class="role-row role-row-duty"')
+        counter_html_cnt = html.count('class="role-row role-row-counter"')
+        self.assertGreater(duty_html_cnt, 0)
+        self.assertEqual(duty_html_cnt, counter_html_cnt)
+        self.assertEqual(
+            len(re.findall(r'role-row-duty[^>]*><span class="role-lbl">值日生：</span></td></tr><tr><td class="role-row role-row-counter"[^>]*><span class="role-lbl">櫃檯：</span></td></tr>', html)),
+            duty_html_cnt,
+        )
+        for name in st.assistants:
+            self.assertNotIn(f"值日生：{name}", html)
+            self.assertNotIn(f"櫃檯：{name}", html)
+
+        # Qt rich-text HTML (rowspan="4", 值日生 row above 櫃檯 row)
+        wdata = build_weekly_sheet_data(st, res, "2027-01-03")
+        qt_html = generate_single_week_qt_html(wdata, st)
+        self.assertNotIn("櫃台", qt_html)
+        self.assertIn('rowspan="4"', qt_html)
+        duty_qt_cnt = qt_html.count("<b>值日生：</b></td>")
+        counter_qt_cnt = qt_html.count("<b>櫃檯：</b></td>")
+        self.assertGreater(duty_qt_cnt, 0)
+        self.assertEqual(duty_qt_cnt, counter_qt_cnt)
+        self.assertLess(qt_html.find("<b>值日生：</b></td>"), qt_html.find("<b>櫃檯：</b></td>"))
+        self.assertIsNone(re.search(r"<b>(?:值日生|櫃檯)：</b>\s*[^<\s]", qt_html))
+
+        # Native A4 PDF (strictly 1 page per week) + Excel
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            pdf_path = root / "week1.pdf"
+            export_weeks_pdf(st, res, pdf_path, week_keys=["2027-01-03"], allow_stale=True)
+            buf = QtCore.QBuffer()
+            buf.setData(QtCore.QByteArray(pdf_path.read_bytes()))
+            buf.open(QtCore.QIODevice.OpenModeFlag.ReadOnly)
+            doc = QtPdf.QPdfDocument()
+            try:
+                doc.load(buf)
+                self.assertEqual(doc.error(), QtPdf.QPdfDocument.Error.None_)
+                self.assertEqual(doc.pageCount(), 1)
+            finally:
+                doc.close()
+                buf.close()
+
+            xlsx_path = root / "week1.xlsx"
+            export_schedule_to_excel(st, res, xlsx_path, week_keys=["2027-01-03"])
+            wb = load_workbook(xlsx_path)
+            try:
+                for sname in wb.sheetnames:
+                    ws = wb[sname]
+                    svals = [str(c.value) for r in ws.iter_rows() for c in r if c.value is not None]
+                    stxt = "\n".join(svals)
+                    self.assertNotIn("櫃台", stxt)
+                    if sname == "週班表":
+                        duty_coords = [(c.row, c.column) for r in ws.iter_rows() for c in r if c.value == "值日生："]
+                        counter_coords = [(c.row, c.column) for r in ws.iter_rows() for c in r if c.value == "櫃檯："]
+                        self.assertGreater(len(duty_coords), 0)
+                        self.assertEqual(len(duty_coords), len(counter_coords))
+                        # Each 櫃檯： sits directly beneath 值日生： (r+1, same col) with identical full-period span
+                        merged_by_tl = {(m.min_row, m.min_col): (m.max_row, m.max_col) for m in ws.merged_cells.ranges}
+                        for r_d, c_d in duty_coords:
+                            self.assertEqual(ws.cell(row=r_d + 1, column=c_d).value, "櫃檯：")
+                            d_max_r, d_max_c = merged_by_tl[(r_d, c_d)]
+                            c_max_r, c_max_c = merged_by_tl[(r_d + 1, c_d)]
+                            self.assertEqual(d_max_r, r_d)
+                            self.assertEqual(c_max_r, r_d + 1)
+                            self.assertEqual(d_max_c, c_max_c)
+                        self.assertFalse(any(v.startswith("值日生：") and len(v) > len("值日生：") for v in svals))
+                        self.assertFalse(any(v.startswith("櫃檯：") and len(v) > len("櫃檯：") for v in svals))
+                    else:
+                        self.assertNotIn("櫃檯", stxt)
+            finally:
+                wb.close()
+
+    def test_settings_assistants_toolbar_removed_toggle_and_leader_pin_buttons(self):
+        import sys
+        from PySide6 import QtWidgets
+        from dental_scheduler.qt_ui.main_window import MainWindow
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            save_state(create_demo_state(), root / "state.json")
+            win = MainWindow(state_dir=root, auto_solve_on_empty=False, show_error_popup=False)
+            try:
+                st_tab = win.settings_tab
+                self.assertFalse(hasattr(st_tab, "btn_leader_pin"))
+                self.assertTrue(callable(st_tab._toggle_selected_asst))
+                self.assertTrue(callable(st_tab._open_leader_pin_dialog))
+                btn_texts = [b.text() for b in st_tab.asst_tab.findChildren(QtWidgets.QPushButton)]
+                self.assertFalse(any("啟用／停用" in t or "老闆密碼" in t for t in btn_texts), btn_texts)
+                self.assertTrue(any("新增助理" in t for t in btn_texts), btn_texts)
+                self.assertTrue(any("編輯選取助理" in t for t in btn_texts), btn_texts)
+                self.assertTrue(any("存檔" in t for t in btn_texts), btn_texts)
+            finally:
+                win.close()
+                win.deleteLater()
+
+    def test_assistant_leave_calendar_shows_all_four_weeks_without_scroll(self):
+        import sys
+        from PySide6 import QtCore, QtWidgets
+        from dental_scheduler.models import set_assistant_cycle_locked, set_assistant_scheduled_off
+        from dental_scheduler.qt_ui.main_window import MainWindow
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            st = create_demo_state()
+            set_assistant_scheduled_off(st.assistants["Aria"], "2027-01-02", True)
+            set_assistant_scheduled_off(st.assistants["Aria"], "2027-01-09", True)
+            set_assistant_scheduled_off(st.assistants["Emily"], "2027-01-02", True)
+            set_assistant_scheduled_off(st.assistants["Emily"], "2027-01-09", True)
+            set_assistant_cycle_locked(st, "Emily", 1, True)
+            save_state(st, root / "state.json")
+            win = MainWindow(state_dir=root, auto_solve_on_empty=False, show_error_popup=False)
+            try:
+                win.tabs.setCurrentWidget(win.calendar_tab)
+                win.calendar_tab.set_calendar_mode("assistant")
+                win.calendar_tab.select_assistant("Aria")
+                win.show()
+                app.processEvents()
+                cal = win.calendar_tab
+                self.assertEqual(len(cal._leave_cells), 28)
+                self.assertGreaterEqual(cal.team_leave_overview_table.height(), 76)
+                self.assertLessEqual(cal.team_leave_overview_table.height(), 130)
+                self.assertTrue(cal._unlocked_chip_row_widget.isVisible())
+                self.assertFalse(cal._locked_chip_row_widget.isVisible())
+                self.assertTrue(cal.lock_switch.isVisible())
+                lock_y = cal.lock_switch.mapTo(cal, QtCore.QPoint(0, cal.lock_switch.height() // 2)).y()
+                chips_y = cal._unlocked_chip_row_widget.mapTo(cal, QtCore.QPoint(0, 0)).y()
+                self.assertLess(lock_y, chips_y, f"lock_switch ({lock_y}) should sit above chips ({chips_y})")
+                self.assertLessEqual(win.minimumSizeHint().width(), 980)
+                self.assertEqual(cal.leave_cal_scroll.verticalScrollBar().maximum(), 0)
+                self.assertEqual(cal.leave_cal_scroll.horizontalScrollBar().maximum(), 0)
+
+                # Locking Aria only changes chip color/text in place without shifting UI vertically
+                cal_y_before = cal.leave_cal_scroll.mapTo(cal, QtCore.QPoint(0, 0)).y()
+                aria_x_before = cal._assistant_status_chips["Aria"].x()
+                aria_y_before = cal._assistant_status_chips["Aria"].y()
+                self.assertIn("color:#0F172A", cal._assistant_status_chips["Aria"].styleSheet())
+                cal.lock_switch.setChecked(True)
+                app.processEvents()
+                self.assertIn("color:#94A3B8", cal._assistant_status_chips["Aria"].styleSheet())
+                self.assertTrue(cal._unlocked_chip_row_widget.isVisible())
+                self.assertFalse(cal._locked_chip_row_widget.isVisible())
+                self.assertLessEqual(abs(cal.leave_cal_scroll.mapTo(cal, QtCore.QPoint(0, 0)).y() - cal_y_before), 2)
+                self.assertEqual(cal._assistant_status_chips["Aria"].x(), aria_x_before)
+                self.assertLessEqual(abs(cal._assistant_status_chips["Aria"].y() - aria_y_before), 2)
             finally:
                 win.close()
                 win.deleteLater()
