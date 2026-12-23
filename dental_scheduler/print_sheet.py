@@ -760,18 +760,18 @@ def generate_printable_html(
   .sheet-page:last-child {{ break-after: auto; page-break-after: auto; }}
   .sheet-header {{ margin-bottom: 4px; text-align: center; }}
   .sheet-title {{
-    font-size: 13px;
+    font-size: 15px;
     font-weight: 700;
     letter-spacing: 0.3px;
     line-height: 1.35;
   }}
   .sheet-subtitle {{
-    font-size: 9.5px;
+    font-size: 10.5px;
     color: #334155;
     margin-top: 1px;
   }}
   .sheet-legend {{
-    font-size: 9px;
+    font-size: 10px;
     color: #1E293B;
     font-weight: 600;
     margin-top: 2px;
@@ -803,16 +803,16 @@ def generate_printable_html(
     border: 2px solid #0F172A;
     vertical-align: top;
   }}
-  .th-date {{ width: 38px; background: #F1F5F9; font-size: 10.5px; padding: 3px 2px; text-align: center; }}
-  .th-period {{ background: #F1F5F9; font-size: 11px; padding: 3px; text-align: center; font-weight: 700; }}
+  .th-date {{ width: 38px; background: #F1F5F9; font-size: 11.5px; padding: 3px 2px; text-align: center; }}
+  .th-period {{ background: #F1F5F9; font-size: 12.5px; padding: 4px; text-align: center; font-weight: 700; }}
   .date-cell {{
     text-align: center;
     vertical-align: middle !important;
     background: #F8FAFC;
     padding: 2px;
   }}
-  .d-num {{ font-size: 10.5px; font-weight: 700; }}
-  .d-wd {{ font-size: 9.5px; color: #1E293B; margin-top: 1px; }}
+  .d-num {{ font-size: 12px; font-weight: 700; }}
+  .d-wd {{ font-size: 10px; color: #1E293B; margin-top: 1px; }}
   .d-hol {{ font-size: 8px; font-weight: 700; color: #991B1B; border: 1px solid #991B1B; border-radius: 2px; margin-top: 2px; }}
   .d-unp {{ font-size: 8px; font-weight: 700; color: #92400E; border: 1px solid #92400E; border-radius: 2px; margin-top: 2px; }}
   .period-td {{ padding: 0; }}
@@ -826,24 +826,24 @@ def generate_printable_html(
     border: 1px solid #64748B;
   }}
   .doc-subhdr {{
-    font-size: 9px;
+    font-size: 10.5px;
     font-weight: 700;
     text-align: center;
-    padding: 2px 1px;
+    padding: 3px 1px;
   }}
   .doc-cell {{
-    height: 82px;
-    padding: 2px 1px;
+    height: 112px;
+    padding: 3px 1px;
     vertical-align: top;
     text-align: center;
-    font-size: 9px;
-    line-height: 1.25;
+    font-size: 11px;
+    line-height: 1.3;
   }}
   .compact-sat-eve .doc-cell {{
-    height: 62px;
-    padding: 1px 1px;
-    font-size: 8.5px;
-    line-height: 1.18;
+    height: 92px;
+    padding: 2px 1px;
+    font-size: 10.5px;
+    line-height: 1.25;
   }}
   .closed-cell {{
     background: #FAFAFA;
@@ -872,14 +872,14 @@ def generate_printable_html(
     font-weight: 700;
   }}
   .time-hint {{
-    font-size: 8px;
+    font-size: 9.5px;
     font-weight: 700;
     color: #991B1B;
     border-bottom: 1px dotted #991B1B;
     margin-bottom: 1px;
   }}
   .asst-name {{
-    font-size: 9px;
+    font-size: 11px;
     font-weight: 600;
     color: #0F172A;
   }}
@@ -890,10 +890,10 @@ def generate_printable_html(
   .asst-name.trainee {{
     color: #475569;
     font-style: italic;
-    font-size: 8.2px;
+    font-size: 9.5px;
   }}
   .gap-tag {{
-    font-size: 8px;
+    font-size: 8.8px;
     color: #991B1B;
     font-weight: 700;
     border: 1px solid #991B1B;
@@ -903,53 +903,53 @@ def generate_printable_html(
     padding: 0 1px;
   }}
   .role-row {{
-    font-size: 8.5px;
-    padding: 2px 4px;
+    font-size: 10px;
+    padding: 3px 5px;
     background: #FFFFFF;
     text-align: left;
-    height: 18px;
+    height: 24px;
   }}
   .compact-sat-eve .role-row {{
-    height: 15px;
-    padding: 1px 3px;
-    font-size: 8px;
+    height: 22px;
+    padding: 2px 4px;
+    font-size: 9.5px;
   }}
   .role-lbl {{ font-weight: 700; color: #1E293B; }}
   .sat-summary-box {{
-    padding: 3px 4px;
+    padding: 4px 5px;
     background: #FFFFFF;
     height: 100%;
   }}
   .bottom-summary-box {{
-    margin-top: 4px;
+    margin-top: 6px;
     border: 2px solid #0F172A;
-    padding: 3px 6px;
+    padding: 4px 8px;
     background: #FFFFFF;
   }}
   .sat-sum-title {{
-    font-size: 9px;
+    font-size: 10.5px;
     font-weight: 700;
     border-bottom: 1px solid #475569;
     padding-bottom: 2px;
     margin-bottom: 3px;
     background: #F1F5F9;
-    padding-left: 3px;
+    padding-left: 4px;
   }}
   .sat-sum-grid {{
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 1px 4px;
+    gap: 2px 6px;
   }}
   .bottom-sum-grid {{
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 1px 12px;
+    gap: 2px 12px;
   }}
-  .sum-item {{ font-size: 8px; line-height: 1.28; }}
+  .sum-item {{ font-size: 9.5px; line-height: 1.32; }}
   .sum-shortfall {{ font-weight: 700; color: #991B1B; }}
   .sum-name {{ font-weight: 700; }}
   .sum-cnt {{ color: #0F172A; }}
-  .sum-off {{ color: #334155; font-size: 7.5px; }}
+  .sum-off {{ color: #334155; font-size: 8.8px; }}
   @media print {{
     body {{ background: #FFFFFF; padding: 0; }}
     .no-print {{ display: none !important; }}
@@ -1022,26 +1022,30 @@ def _qt_doctor_cell_html(
     left_thick: bool = False,
     right_thick: bool = False,
     state: Optional[AppState] = None,
+    extra_cell_pad_px: int = 0,
 ) -> str:
     b_left = "2px solid #0F172A" if left_thick else "1px solid #64748B"
     b_right = "2px solid #0F172A" if right_thick else "1px solid #64748B"
     border_css = f"border-left:{b_left}; border-right:{b_right}; border-top:1px solid #64748B; border-bottom:1px solid #64748B;"
+    pad_bot = 5 + max(0, int(extra_cell_pad_px))
 
     if doc_info.get("is_unprovided"):
         return (
             f'<td align="center" valign="middle" bgcolor="#FEFCE8" height="{cell_height_px}" '
-            f'style="{border_css} color:#854D0E; font-size:8.5pt; font-weight:bold; padding:2px;">待確認</td>'
+            f'style="{border_css} color:#854D0E; font-size:9.5pt; font-weight:bold; '
+            f'padding-top:5px; padding-bottom:{pad_bot}px; padding-left:1px; padding-right:1px;">待確認</td>'
         )
     if not doc_info["is_open"]:
         return (
             f'<td align="center" valign="middle" bgcolor="#FAFAFA" height="{cell_height_px}" '
-            f'style="{border_css} color:#475569; font-size:15pt; font-weight:bold; padding:2px;">/</td>'
+            f'style="{border_css} color:#475569; font-size:18pt; font-weight:bold; '
+            f'padding-top:5px; padding-bottom:{pad_bot}px; padding-left:1px; padding-right:1px;">/</td>'
         )
 
     lines: list[str] = []
     if show_time_hints and doc_info["time_hint"]:
         lines.append(
-            f'<div style="color:#991B1B; font-size:8pt; font-weight:bold;">'
+            f'<div style="color:#991B1B; font-size:9pt; font-weight:bold; margin:1px 0;">'
             f'{html.escape(doc_info["time_hint"])}</div>'
         )
     locked_set = set(doc_info["locked"])
@@ -1053,19 +1057,19 @@ def _qt_doctor_cell_html(
         if is_tr:
             inner = f"<u>{html.escape(disp)}</u>" if n in locked_set else html.escape(disp)
             lines.append(
-                f'<div style="color:#475569; font-size:7.4pt; font-style:italic; font-weight:600;">{inner}</div>'
+                f'<div style="color:#475569; font-size:8.5pt; font-style:italic; font-weight:600; margin:1px 0;">{inner}</div>'
             )
         elif n in locked_set:
             lines.append(
-                f'<div style="color:#0F172A; font-size:8.5pt; font-weight:bold;"><u>{html.escape(disp)}</u></div>'
+                f'<div style="color:#0F172A; font-size:10pt; font-weight:bold; margin:1px 0;"><u>{html.escape(disp)}</u></div>'
             )
         else:
             lines.append(
-                f'<div style="color:#0F172A; font-size:8.5pt; font-weight:600;">{html.escape(disp)}</div>'
+                f'<div style="color:#0F172A; font-size:10pt; font-weight:600; margin:1px 0;">{html.escape(disp)}</div>'
             )
     if doc_info["has_gap"]:
         lines.append(
-            f'<div style="color:#991B1B; background-color:#FEE2E2; font-size:6.8pt; font-weight:bold; margin-top:2px;">'
+            f'<div style="color:#991B1B; background-color:#FEE2E2; font-size:7.8pt; font-weight:bold; margin-top:3px;">'
             f'[{html.escape(doc_info["gap_text"])}]</div>'
         )
     if not lines:
@@ -1076,23 +1080,25 @@ def _qt_doctor_cell_html(
             f'style="{border_css} padding:0;">'
             f'<table width="100%" cellspacing="0" cellpadding="2" style="border-collapse:collapse;">'
             f'<tr><td align="center" bgcolor="#F3E8FF" '
-            f'style="color:#6B21A8; font-size:7.2pt; font-weight:bold; border-bottom:1px solid #D8B4FE; padding:2px;">'
+            f'style="color:#6B21A8; font-size:8pt; font-weight:bold; border-bottom:1px solid #D8B4FE; padding:2px 1px;">'
             f'Dr.I／Dr.K 共用</td></tr>'
-            f'<tr><td align="center" valign="top" bgcolor="#DCFCE7" style="padding:3px 2px;">'
+            f'<tr><td align="center" valign="top" bgcolor="#DCFCE7" '
+            f'style="padding-top:4px; padding-bottom:{pad_bot}px; padding-left:1px; padding-right:1px;">'
             f'{"".join(lines)}</td></tr>'
             f'</table></td>'
         )
     return (
         f'<td align="center" valign="top" bgcolor="#FFFFFF" height="{cell_height_px}" '
-        f'style="{border_css} padding:3px 2px;">{"".join(lines)}</td>'
+        f'style="{border_css} padding-top:5px; padding-bottom:{pad_bot}px; padding-left:1px; padding-right:1px;">'
+        f'{"".join(lines)}</td>'
     )
 
 
 def _qt_summary_table_html(items: list[dict[str, Any]], placement: str) -> str:
     half = (len(items) + 1) // 2
     sum_rows: list[str] = []
-    font_sz = "7.5pt" if placement == "sat_eve" else "8.8pt"
-    pad = "2px 4px" if placement == "sat_eve" else "3px 8px"
+    font_sz = "8.4pt" if placement == "sat_eve" else "9.5pt"
+    pad = "3px 4px" if placement == "sat_eve" else "4px 8px"
     for r_i in range(half):
         left_it = items[r_i]
         right_it = items[r_i + half] if (r_i + half) < len(items) else None
@@ -1116,10 +1122,10 @@ def _qt_summary_table_html(items: list[dict[str, Any]], placement: str) -> str:
             b_bot = "2px solid #0F172A" if is_last else "1px dotted #CBD5E1"
             sum_rows.append(
                 f'<tr>'
-                f'<td width="50%" valign="top" style="font-size:{font_sz}; padding:{pad}; '
+                f'<td width="50%" valign="top" style="font-size:{font_sz}; line-height:1.28; padding:{pad}; '
                 f'border-left:2px solid #0F172A; border-right:1px solid #94A3B8; border-bottom:{b_bot};">'
                 f'{_fmt_cell(left_it)}</td>'
-                f'<td width="50%" valign="top" style="font-size:{font_sz}; padding:{pad}; '
+                f'<td width="50%" valign="top" style="font-size:{font_sz}; line-height:1.28; padding:{pad}; '
                 f'border-left:1px solid #94A3B8; border-right:2px solid #0F172A; border-bottom:{b_bot};">'
                 f'{_fmt_cell(right_it)}</td>'
                 f'</tr>'
@@ -1128,10 +1134,10 @@ def _qt_summary_table_html(items: list[dict[str, Any]], placement: str) -> str:
             b_bot = "none" if is_last else "1px dotted #CBD5E1"
             sum_rows.append(
                 f'<tr>'
-                f'<td width="50%" valign="top" style="font-size:{font_sz}; padding:{pad}; '
+                f'<td width="50%" valign="top" style="font-size:{font_sz}; line-height:1.25; padding:{pad}; '
                 f'border-right:1px dotted #CBD5E1; border-bottom:{b_bot};">'
                 f'{_fmt_cell(left_it)}</td>'
-                f'<td width="50%" valign="top" style="font-size:{font_sz}; padding:{pad}; border-bottom:{b_bot};">'
+                f'<td width="50%" valign="top" style="font-size:{font_sz}; line-height:1.25; padding:{pad}; border-bottom:{b_bot};">'
                 f'{_fmt_cell(right_it)}</td>'
                 f'</tr>'
             )
@@ -1142,7 +1148,7 @@ def _qt_summary_table_html(items: list[dict[str, Any]], placement: str) -> str:
             '<table width="100%" cellspacing="0" cellpadding="1" '
             'style="border-collapse:collapse; margin-top:8px;">'
             f'<tr><td colspan="2" bgcolor="#F1F5F9" '
-            f'style="font-size:9.2pt; font-weight:bold; border:2px solid #0F172A; padding:4px 8px;">'
+            f'style="font-size:10pt; font-weight:bold; border:2px solid #0F172A; padding:5px 8px;">'
             f'{title}</td></tr>'
             f'{"".join(sum_rows)}'
             '</table>'
@@ -1150,7 +1156,7 @@ def _qt_summary_table_html(items: list[dict[str, Any]], placement: str) -> str:
     return (
         '<table width="100%" cellspacing="0" cellpadding="1" style="border-collapse:collapse;">'
         '<tr><td colspan="2" bgcolor="#F1F5F9" '
-        'style="font-size:8.5pt; font-weight:bold; border-bottom:1px solid #475569; padding:3px 5px;">'
+        'style="font-size:9.5pt; font-weight:bold; border-bottom:1px solid #475569; padding:4px 5px;">'
         '本週助理診數統計</td></tr>'
         f'{"".join(sum_rows)}'
         '</table>'
@@ -1172,7 +1178,7 @@ def _qt_badges_html(badges: list[dict[str, str]]) -> str:
     for b in badges:
         bg, fg = palette.get(b["kind"], ("#F1F5F9", "#0F172A"))
         out.append(
-            f'<span style="background-color:{bg}; color:{fg}; font-size:9pt; font-weight:bold;">'
+            f'<span style="background-color:{bg}; color:{fg}; font-size:9.5pt; font-weight:bold;">'
             f'【{html.escape(b["text"])}】</span>'
         )
     return " ".join(out)
@@ -1182,6 +1188,9 @@ def generate_single_week_qt_html(
     wdata: dict[str, Any],
     state: AppState,
     show_time_hints: bool = True,
+    *,
+    extra_cell_pad_px: int = 0,
+    duty_pad_v_px: int = 5,
 ) -> str:
     """Generate clean flat-grid HTML4/CSS2 markup for ONE single A4 portrait page (one Sun-Sat week)."""
     week_docs = wdata["doc_order"]
@@ -1189,7 +1198,7 @@ def generate_single_week_qt_html(
     sat_has_eve = wdata["sat_has_eve"]
     cell_height_px = 112 if sat_has_eve else 150
 
-    date_pct = 7
+    date_pct = 6.5
     doc_pct = round((100.0 - date_pct) / (3 * n_docs), 2)
 
     rows: list[str] = []
@@ -1197,15 +1206,15 @@ def generate_single_week_qt_html(
         is_sat = day["weekday"] == 5
         extra_bits: list[str] = []
         if day["is_holiday"]:
-            extra_bits.append('<div style="font-size:7.5pt; font-weight:bold; color:#991B1B;">國假</div>')
+            extra_bits.append('<div style="font-size:8.5pt; font-weight:bold; color:#991B1B;">國假</div>')
         if day["is_unprovided"]:
-            extra_bits.append('<div style="font-size:7.5pt; font-weight:bold; color:#854D0E;">待確認</div>')
+            extra_bits.append('<div style="font-size:8.5pt; font-weight:bold; color:#854D0E;">待確認</div>')
 
         date_td = (
             f'<td rowspan="3" width="{date_pct}%" align="center" valign="middle" bgcolor="#F8FAFC" '
             f'style="border:2px solid #0F172A; padding:2px;">'
-            f'<div style="font-size:9.5pt; font-weight:bold;">{html.escape(day["short_date"])}</div>'
-            f'<div style="font-size:8.5pt; color:#1E293B;">({html.escape(day["weekday_zh"])})</div>'
+            f'<div style="font-size:10.5pt; font-weight:bold;">{html.escape(day["short_date"])}</div>'
+            f'<div style="font-size:9.5pt; color:#1E293B;">({html.escape(day["weekday_zh"])})</div>'
             f'{"".join(extra_bits)}'
             f'</td>'
         )
@@ -1236,7 +1245,7 @@ def generate_single_week_qt_html(
                     f'<td width="{doc_pct}%" align="center" bgcolor="{pal["bg"]}" '
                     f'style="border-left:{b_l}; border-right:{b_r}; border-top:2px solid #0F172A; '
                     f'border-bottom:1px solid #64748B; color:{pal["text"]}; '
-                    f'font-size:8.5pt; font-weight:bold; padding:3px 1px;">{html.escape(doc_label)}</td>'
+                    f'font-size:9.5pt; font-weight:bold; padding:4px 1px;">{html.escape(doc_label)}</td>'
                 )
                 staff_tds.append(
                     _qt_doctor_cell_html(
@@ -1246,15 +1255,16 @@ def generate_single_week_qt_html(
                         left_thick=left_thick,
                         right_thick=right_thick,
                         state=state,
+                        extra_cell_pad_px=extra_cell_pad_px,
                     )
                 )
 
             # 值日生保留空白手寫欄（供非跟診人員手寫，不填入跟診助理姓名）
             duty_tds.append(
-                f'<td colspan="{n_docs}" height="20" valign="middle" bgcolor="#FFFFFF" '
+                f'<td colspan="{n_docs}" height="24" valign="middle" bgcolor="#FFFFFF" '
                 f'style="border-left:2px solid #0F172A; border-right:2px solid #0F172A; '
                 f'border-top:1px solid #64748B; border-bottom:2px solid #0F172A; '
-                f'font-size:8.2pt; padding:2px 5px;">'
+                f'font-size:9.5pt; padding:{max(3, int(duty_pad_v_px))}px 6px;">'
                 f'<b>值日生：</b></td>'
             )
 
@@ -1275,7 +1285,7 @@ def generate_single_week_qt_html(
     badges_html = _qt_badges_html(wdata["badges"])
     doctor_legend = wdata.get("doctor_legend", "")
     legend_div = (
-        f'<div align="center" style="font-size:8.2pt; font-weight:bold; color:#1E293B; margin-bottom:4px;">'
+        f'<div align="center" style="font-size:9.2pt; font-weight:bold; color:#1E293B; margin-bottom:5px;">'
         f'{html.escape(doctor_legend)}</div>'
         if doctor_legend
         else ""
@@ -1286,19 +1296,19 @@ def generate_single_week_qt_html(
         cs_d, ce_d = cycle_date_range(int(wdata.get("cycle_index", 1)))
         cyc_rng = f"{cs_d.month}/{cs_d.day}–{ce_d.month}/{ce_d.day}"
     body = (
-        f'<div align="center" style="font-size:11.5pt; font-weight:bold; margin-bottom:2px;">'
+        f'<div align="center" style="font-size:11.5pt; font-weight:bold; margin-bottom:3px;">'
         f'{html.escape(wdata["cycle_label"])}（第 {wdata["week_in_cycle"]} 週／共 4 週｜四週變形 {html.escape(cyc_rng)}）｜'
         f'{html.escape(wdata["week_range_text"])} {badges_html}</div>'
-        f'<div align="center" style="font-size:8.8pt; color:#334155; margin-bottom:2px;">'
+        f'<div align="center" style="font-size:9.5pt; color:#334155; margin-bottom:2px;">'
         f'{html.escape(wdata["sunday_note"])}{hol_note}</div>'
         f'{legend_div}'
         f'<table width="100%" cellspacing="0" cellpadding="0" '
         f'style="border-collapse:collapse; border:2px solid #0F172A;">'
         f'<tr>'
-        f'<th width="{date_pct}%" bgcolor="#F1F5F9" style="border:2px solid #0F172A; font-size:9pt; padding:4px 2px;">日期</th>'
-        f'<th colspan="{n_docs}" bgcolor="#F1F5F9" style="border:2px solid #0F172A; font-size:10pt; padding:4px;">早班</th>'
-        f'<th colspan="{n_docs}" bgcolor="#F1F5F9" style="border:2px solid #0F172A; font-size:10pt; padding:4px;">午班</th>'
-        f'<th colspan="{n_docs}" bgcolor="#F1F5F9" style="border:2px solid #0F172A; font-size:10pt; padding:4px;">晚班</th>'
+        f'<th width="{date_pct}%" bgcolor="#F1F5F9" style="border:2px solid #0F172A; font-size:10pt; padding:5px 2px;">日期</th>'
+        f'<th colspan="{n_docs}" bgcolor="#F1F5F9" style="border:2px solid #0F172A; font-size:11pt; padding:5px;">早班</th>'
+        f'<th colspan="{n_docs}" bgcolor="#F1F5F9" style="border:2px solid #0F172A; font-size:11pt; padding:5px;">午班</th>'
+        f'<th colspan="{n_docs}" bgcolor="#F1F5F9" style="border:2px solid #0F172A; font-size:11pt; padding:5px;">晚班</th>'
         f'</tr>'
         f'{"".join(rows)}'
         f'</table>'
@@ -1371,8 +1381,8 @@ def render_weeks_to_painter_device(
     else:
         target_rect = QtCore.QRectF(0, 0, device.width(), device.height())
 
-    # Logical width matching A4 portrait proportions (1000 x ~1440px -> ~62px per doctor column)
-    logical_width = 1000.0
+    # Logical width matching A4 portrait proportions (~870px -> ~62px per doctor, ~0.86x scale)
+    logical_width = 870.0
 
     painter = QtGui.QPainter()
     if not painter.begin(device):
@@ -1380,25 +1390,45 @@ def render_weeks_to_painter_device(
     try:
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QtGui.QPainter.RenderHint.TextAntialiasing, True)
+        base_font = QtGui.QFont("Microsoft JhengHei", 9)
+
+        def _layout_week_doc(wdata_obj: dict[str, Any], extra_pad: int, duty_pad: int) -> tuple[QtGui.QTextDocument, float, float]:
+            html_str = generate_single_week_qt_html(
+                wdata_obj,
+                state,
+                show_time_hints=show_time_hints,
+                extra_cell_pad_px=extra_pad,
+                duty_pad_v_px=duty_pad,
+            )
+            d = QtGui.QTextDocument()
+            d.setDocumentMargin(0)
+            d.setDefaultFont(base_font)
+            d.setHtml(html_str)
+            # Set textWidth AFTER setHtml (and do NOT call adjustSize, which collapses width="100%" tables)
+            d.setTextWidth(logical_width)
+            sz = d.size()
+            return d, max(logical_width, float(sz.width())), max(1.0, float(sz.height()))
 
         for idx_pos, wk in enumerate(target_weeks):
             if idx_pos > 0:
                 device.newPage()
 
             wdata = build_weekly_sheet_data(state, result, wk, adjacent_states=adjacent_states)
-            html_str = generate_single_week_qt_html(wdata, state, show_time_hints=show_time_hints)
+            doc, doc_w, doc_h = _layout_week_doc(wdata, 0, 5)
+            target_h = doc_w * (float(target_rect.height()) / float(target_rect.width()))
 
-            doc = QtGui.QTextDocument()
-            doc.setDocumentMargin(0)
-            base_font = QtGui.QFont("Microsoft JhengHei", 8)
-            doc.setDefaultFont(base_font)
-            doc.setHtml(html_str)
-            # Set textWidth AFTER setHtml (and do NOT call adjustSize, which collapses width="100%" tables)
-            doc.setTextWidth(logical_width)
-
-            doc_size = doc.size()
-            doc_w = max(logical_width, float(doc_size.width()))
-            doc_h = max(1.0, float(doc_size.height()))
+            if doc_h < target_h * 0.93:
+                slack = target_h * 0.96 - doc_h
+                duty_pad = min(11, max(5, 5 + int((slack * 0.20) / 12.0)))
+                rem_slack = max(0.0, slack - 12.0 * (duty_pad - 5))
+                extra_pad = max(0, min(65, int(rem_slack / 6.0)))
+                doc2, doc2_w, doc2_h = _layout_week_doc(wdata, extra_pad, duty_pad)
+                if doc2_h > target_h and extra_pad > 0:
+                    overshoot = doc2_h - target_h
+                    adj_pad = max(0, extra_pad - int(overshoot / 6.0) - 2)
+                    doc2, doc2_w, doc2_h = _layout_week_doc(wdata, adj_pad, duty_pad)
+                if doc2_h <= target_h and doc2_w <= doc_w + 1.0:
+                    doc, doc_w, doc_h = doc2, doc2_w, doc2_h
 
             scale_x = float(target_rect.width()) / doc_w
             scale_y = float(target_rect.height()) / doc_h
